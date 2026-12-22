@@ -1,0 +1,380 @@
+package keel_lsp version "1.0.0"
+module lsp_db_fs
+
+import package std module path
+import package keel_compiler module support.blake256
+import package keel_compiler module support.diag
+import package keel_compiler module support.ordered_map
+import package keel_compiler module pkg.manifest
+import package keel_compiler module pkg.mod_graph as graph
+import package keel_compiler module pkg.paths
+import package keel_compiler module pkg.resolved_graph as rg
+import package keel_compiler module pkg.text
+
+fn hex_digit(c: Int) -> Option[Int] / {} {
+  if c >= 48 && c <= 57 { return .Some(c - 48) }
+  if c >= 97 && c <= 102 { return .Some(10 + c - 97) }
+  if c >= 65 && c <= 70 { return .Some(10 + c - 65) }
+  .None
+}
+
+fn percent_decode(s: String) -> String / {} {
+  let raw = s.bytes()
+  let out = Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      if raw[i] == 37 && i + 2 < raw.len {
+        match (hex_digit(raw[i + 1]), hex_digit(raw[i + 2])) {
+          (.Some(hi), .Some(lo)) => {
+            b.push_byte((hi << 4) | lo)
+            i = i + 3
+          },
+          _ => {
+            b.push_byte(raw[i])
+            i = i + 1
+          }
+        }
+      } else {
+        b.push_byte(raw[i])
+        i = i + 1
+      }
+    }
+  }
+  text.decode(out)
+}
+
+fn slashify(s: String) -> String / {} {
+  let raw = s.bytes()
+  text.decode(Bytes.build { b =>
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      b.push_byte(if c == 92 { 47 } else { c })
+      i = i + 1
+    }
+  })
+}
+
+pub fn starts_with(s: String, prefix: String) -> Bool / {} {
+  let a = s.bytes()
+  let b = prefix.bytes()
+  a.len >= b.len && a[0..<b.len] == b
+}
+
+pub fn ends_with(s: String, suffix: String) -> Bool / {} {
+  let a = s.bytes()
+  let b = suffix.bytes()
+  a.len >= b.len && a[(a.len - b.len)..<a.len] == b
+}
+
+fn is_ascii_alpha(c: Int) -> Bool / {} =
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+
+fn is_windows_path_bytes(rb: Bytes) -> Bool / {} =
+  (rb.len >= 3 && rb[0] == 47 && is_ascii_alpha(rb[1]) && rb[2] == 58) ||
+  (rb.len >= 2 && is_ascii_alpha(rb[0]) && rb[1] == 58) ||
+  (rb.len >= 2 && rb[0] == 92 && rb[1] == 92)
+
+pub fn uri_to_path(uri: String) -> Option[String] / {} {
+  if !starts_with(uri, "file://") { return .None }
+  let raw = uri.bytes()
+  let rest0 = percent_decode(text.decode(raw[7..<raw.len]))
+  let rest1 = if is_windows_path_bytes(rest0.bytes()) { slashify(rest0) } else { rest0 }
+  let rb = rest1.bytes()
+  let rest = if rb.len >= 3 && rb[0] == 47 && is_ascii_alpha(rb[1]) && rb[2] == 58 {
+    text.decode(rb[1..<rb.len])
+  } else { rest1 }
+  if rest == "" { .None } else { .Some(rest) }
+}
+
+pub fn path_to_uri(p_raw: String) -> String / {} {
+  let is_win = is_windows_path_bytes(p_raw.bytes())
+  let p0 = if is_win { slashify(p_raw) } else { p_raw }
+  let p = normalize_uri_path(p0)
+  let raw = p.bytes()
+  let out = Bytes.build { b =>
+    b.push_string("file://")
+    if raw.len >= 2 && raw[1] == 58 {
+      b.push_byte(47)
+    } else if raw.len == 0 || raw[0] != 47 {
+      b.push_byte(47)
+    }
+    let mut i = 0
+    while i < raw.len {
+      let c = raw[i]
+      if c == 32 { b.push_string("%20") }
+      else if c == 35 { b.push_string("%23") }
+      else if c == 37 { b.push_string("%25") }
+      else if c == 63 { b.push_string("%3F") }
+      else if c == 92 { b.push_string("%5C") }
+      else { b.push_byte(c) }
+      i = i + 1
+    }
+  }
+  text.decode(out)
+}
+
+fn normalize_uri_path(p: String) -> String / {} {
+  let raw = p.bytes()
+  let unc = raw.len >= 2 && raw[0] == 47 && raw[1] == 47
+  let parts = text.split(p, 47)
+  let out = List[String].build { b =>
+    let mut i = 0
+    while i < parts.len {
+      let part = parts[i]
+      if part == "" {
+        if i == 0 || (unc && i == 1) { b.push(part) }
+      } else if part != "." {
+        b.push(part)
+      }
+      i = i + 1
+    }
+  }
+  out.join("/")
+}
+
+pub fn is_regular_file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(t) => match io.metadata(t) { .Ok(("file", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+pub fn is_dir(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("dir", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(t) => match io.metadata(t) { .Ok(("dir", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+pub fn read_disk_opt(p: String) -> Option[String] / IO {
+  if !is_regular_file(p) { return .None }
+  match io.read_file(p) {
+    .Ok(s) => .Some(s),
+    .Err(_) => .None
+  }
+}
+
+pub fn norm_path_key(p: String) -> String / IO {
+  let canon = match graph.canonical_path(p) {
+    .Ok(c) => c,
+    .Err(_) => paths.canonical(p)
+  }
+  if io.platform().0 == "windows" { paths.lower(canon) } else { canon }
+}
+
+pub fn owning_pkg_root(fpath: String) -> Option[String] / IO =
+  match graph.discover_workspace(path.dirname(fpath)) {
+    .Ok(.Some(toml_path)) => .Some(path.dirname(toml_path)),
+    _ => .None
+  }
+
+fn dedup_sorted(xs: List[String]) -> List[String] / {} {
+  let sorted = ordered_map.sort_strings(xs)
+  List[String].build { out =>
+    let mut i = 0
+    while i < sorted.len {
+      if i == 0 || sorted[i] != sorted[i - 1] { out.push(sorted[i]) }
+      i = i + 1
+    }
+  }
+}
+
+fn walk_dir_fingerprint(rel: String, abs: String, out: scoped mut Bytes) -> Unit / IO {
+  let entries: List[String] = match io.read_dir(abs) {
+    .Ok(xs) => ordered_map.sort_strings(xs),
+    .Err(_) => []
+  }
+  let mut i = 0
+  while i < entries.len {
+    let name = entries[i]
+    let p = path.join(abs, name)
+    let r = if rel == "" { name } else { "${rel}/${name}" }
+    if is_dir(p) {
+      walk_dir_fingerprint(r, p, out)
+    } else {
+      out.push_string(r)
+      out.push_byte(0)
+      let content = match read_disk_opt(p) { .Some(s) => s, .None => "<unreadable>" }
+      out.push_string(content)
+      out.push_byte(0)
+    }
+    i = i + 1
+  }
+}
+
+pub fn fingerprint_dir_contents(dir: String) -> String / IO {
+  if !is_dir(dir) { return "<missing>" }
+  let raw = Bytes.build { out => walk_dir_fingerprint("", dir, out) }
+  blake256.hash_bytes(raw)
+}
+
+fn add_file_fingerprint(out: scoped mut Bytes, p: String) -> Unit / IO {
+  out.push_string(p)
+  out.push_byte(0)
+  let content = match read_disk_opt(p) { .Some(s) => s, .None => "<missing>" }
+  out.push_string(content)
+  out.push_byte(0)
+}
+
+pub fn fingerprint_ws_pkg_files(ws_root: String, watched_manifests: List[String],
+                                watched_git_dirs: List[String]) -> String / IO {
+  let raw = Bytes.build { out =>
+    add_file_fingerprint(out, path.join(ws_root, "keel.toml"))
+    add_file_fingerprint(out, path.join(ws_root, "keel.lock"))
+    add_file_fingerprint(out, path.join(path.join(ws_root, ".keel"), "overrides.toml"))
+    let mut i = 0
+    while i < watched_manifests.len {
+      add_file_fingerprint(out, watched_manifests[i])
+      i = i + 1
+    }
+    i = 0
+    while i < watched_git_dirs.len {
+      let dir = watched_git_dirs[i]
+      out.push_string(dir)
+      out.push_byte(0)
+      out.push_string(fingerprint_dir_contents(dir))
+      out.push_byte(0)
+      i = i + 1
+    }
+  }
+  blake256.hash_bytes(raw)
+}
+
+fn is_relative_path(p: String) -> Bool / {} {
+  let b = p.bytes()
+  if b.len == 0 { return true }
+  if b[0] == 47 || b[0] == 92 { return false }
+  if b.len >= 2 && b[1] == 58 { return false }
+  true
+}
+
+pub fn collect_local_manifest_paths(norm: fn(String) -> String / {IO, Mut},
+                                    ws_root: String) -> List[String] / {IO, Mut} {
+  let seen = MutSet[String].new()
+  let out = MutList[String].new()
+  fn walk(dir: String) -> Unit / {IO, Mut} {
+    let canon = norm(dir)
+    if !seen.insert(canon) { return unit }
+    let toml = path.join(dir, "keel.toml")
+    if !is_regular_file(toml) { return unit }
+    out.push(toml)
+    let raw = match read_disk_opt(toml) { .Some(s) => s, .None => return unit }
+    match manifest.parse(toml, raw) {
+      .Err(_) => unit,
+      .Ok(m) => {
+        let deps = m.deps.entries()
+        let mut i = 0
+        while i < deps.len {
+          match deps[i].1.source {
+            .Local(p) => {
+              let next = if is_relative_path(p) { path.join(dir, p) } else { p }
+              let resolved = norm(next)
+              let target = if is_dir(resolved) { resolved }
+                else if path.basename(resolved) == "keel.toml" { path.dirname(resolved) }
+                else { resolved }
+              walk(target)
+            },
+            .Builtin(_) => unit,
+            .Git(_) => unit
+          }
+          i = i + 1
+        }
+      }
+    }
+  }
+  walk(ws_root)
+  dedup_sorted(out.snapshot())
+}
+
+pub fn watched_paths_of_rg(norm: fn(String) -> String / {IO, Mut}, ws_root: String,
+                           rg_opt: Option[rg.ResolvedGraph]) -> (List[String], List[String]) / {IO, Mut} {
+  let local_m = collect_local_manifest_paths(norm, ws_root)
+  match rg_opt {
+    .None => (local_m, []),
+    .Some(r) => {
+      let manifests = MutList[String].new()
+      local_m.for_each(p => manifests.push(p))
+      let git_dirs = MutList[String].new()
+      let mut i = 0
+      while i < r.rg_packages.len {
+        let rp = r.rg_packages[i]
+        match rp.rp_provenance {
+          .ProvPath(_) => manifests.push(path.join(rp.rp_root, "keel.toml")),
+          .ProvOverride(_) => manifests.push(path.join(rp.rp_root, "keel.toml")),
+          .ProvGit(_, _, _, _) => git_dirs.push(rp.rp_root),
+          .ProvRoot => unit,
+          .ProvBuiltin(_) => unit
+        }
+        i = i + 1
+      }
+      (dedup_sorted(manifests.snapshot()), dedup_sorted(git_dirs.snapshot()))
+    }
+  }
+}
+
+pub fn strip_prefix(prefix: String, s: String) -> Option[String] / {} {
+  if !starts_with(s, prefix) { return .None }
+  let raw = s.bytes()
+  let plen = prefix.byte_len()
+  .Some(text.decode(raw[plen..<raw.len]))
+}
+
+pub fn sub_str(s: String, start: Int, stop: Int) -> String / {} {
+  let raw = s.bytes()
+  let a = if start < 0 { 0 } else if start > raw.len { raw.len } else { start }
+  let b = if stop < a { a } else if stop > raw.len { raw.len } else { stop }
+  text.decode(raw[a..<b])
+}
+
+pub fn parse_nonneg_int(s: String) -> Option[Int] / {} {
+  let b = s.bytes()
+  if b.len == 0 { return .None }
+  let mut acc = 0
+  let mut i = 0
+  while i < b.len {
+    let c = b[i]
+    if c < 48 || c > 57 { return .None }
+    acc = acc * 10 + (c - 48)
+    i = i + 1
+  }
+  .Some(acc)
+}
+
+pub fn split_symbol_target(key: String) -> Option[(String, String, List[String], String, Option[String])] / Mut {
+  if !starts_with(key, "#symbol:") { return .None }
+  let raw = key.bytes()
+  let acc = MutList[String].new()
+  let mut off = 8
+  let mut meth_opt: Option[String] = .None
+  while off < raw.len {
+    if raw[off] == 46 && off + 1 < raw.len {
+      meth_opt = .Some(text.decode(raw[(off + 1)..<raw.len]))
+      break
+    }
+    let mut colon = off
+    while colon < raw.len && raw[colon] != 58 { colon = colon + 1 }
+    if colon >= raw.len { return .None }
+    let len_str = text.decode(raw[off..<colon])
+    let size = match parse_nonneg_int(len_str) {
+      .Some(n) if n >= 0 && colon + 1 + n <= raw.len => n,
+      _ => return .None
+    }
+    acc.push(text.decode(raw[(colon + 1)..<(colon + 1 + size)]))
+    off = colon + 1 + size
+  }
+  let parts = acc.snapshot()
+  if parts.len < 3 { return .None }
+  let pkg = parts[0]
+  let ver = parts[1]
+  let local = parts[parts.len - 1]
+  let mod_path = List[String].build { out =>
+    let mut i = 2
+    while i < parts.len - 1 { out.push(parts[i]); i = i + 1 }
+  }
+  .Some((pkg, ver, mod_path, local, meth_opt))
+}

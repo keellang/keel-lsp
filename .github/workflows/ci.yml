@@ -1,0 +1,15 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Keel
+        run: curl -fsSL https://raw.githubusercontent.com/keellang/keel/main/install.sh | sh
+      - name: Test Keel package
+        run: keel test
+      - name: Test LSP protocol
+        run: python3 scripts/test_lsp.py --lsp target/release/keel_lsp

@@ -1,0 +1,40 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+jobs:
+  release:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release
+        run: keel build --release
+      - name: Package
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "dist/keel-lsp-${version}-${{ matrix.target }}.zip" target/release/keel_lsp.exe
+          else
+            tar -czf "dist/keel-lsp-${version}-${{ matrix.target }}.tar.gz" -C target/release keel_lsp
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keel-lsp-${{ matrix.target }}
+          path: dist/*
+      - name: Generate checksums
+        if: matrix.os == 'ubuntu-latest'
+        run: sha256sum dist/* > dist/SHA256SUMS.txt

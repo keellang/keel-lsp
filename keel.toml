@@ -1,0 +1,10 @@
+[package]
+name = "keel_lsp"
+version = "1.0.0"
+lib = "lib"
+entry = "main"
+src_dir = "src"
+
+[dependencies]
+std = { builtin = "std" }
+keel_compiler = { path = "../keel-lang/compiler" }

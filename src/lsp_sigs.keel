@@ -1,0 +1,400 @@
+package keel_lsp version "1.0.0"
+module lsp_sigs
+
+// Signature/binding facts shared by `textDocument/inlayHint` and `keel lint`.
+// Everything is read from the existing checker `Annotations` (`returns` keyed by
+// `FnSig.sig_at`, `patterns` keyed by pattern span); nothing is re-inferred.
+
+import package keel_compiler module support.diag
+import package keel_compiler module support.symbol
+import package keel_compiler module syntax.ast
+import package keel_compiler module syntax.lexer
+import package keel_compiler module check.annotations as ann
+import package keel_compiler module check.checker
+import package keel_compiler module check.types as t
+
+pub enum SiteKind { SiteFn, SiteMethod, SiteLocalFn }
+
+// A function or method declared without `-> T`.
+pub record RetSite(
+  rs_name: String,
+  rs_kind: SiteKind,
+  rs_vis: ast.Vis,
+  rs_name_at: diag.Span,
+  rs_sig_at: diag.Span,
+  rs_ty: Option[t.Ty]
+)
+
+// A `let NAME = ...` binding without a type annotation.
+pub record LetSite(ls_name: String, ls_at: diag.Span, ls_ty: Option[t.Ty])
+
+pub record Sites(rets: List[RetSite], lets: List[LetSite])
+
+// An LSP inlay hint anchored at a byte offset of the document.
+pub record Hint(h_offset: Int, h_label: String, h_pad_left: Bool)
+
+record Acc(rets: MutList[RetSite], lets: MutList[LetSite], notes: ann.Annotations)
+
+fn note_fn(acc: Acc, kind: SiteKind, f: ast.FnDecl) -> Unit / Mut {
+  let fsig = f.fn_sig
+  match fsig.sig_ret {
+    .Some(_) => unit,
+    .None => acc.rets.push(RetSite(fsig.sig_name, kind, fsig.sig_vis, fsig.sig_name_at, fsig.sig_at,
+      acc.notes.returns.get(ann.span_key(fsig.sig_at))))
+  }
+}
+
+fn note_let(acc: Acc, pat: ast.Pattern, typ: Option[ast.Typ]) -> Unit / Mut {
+  match (typ, pat.pat_node) {
+    (.None, .PatVar(name)) => acc.lets.push(LetSite(name, pat.pat_at, acc.notes.patterns.get(ann.span_key(pat.pat_at)))),
+    _ => unit
+  }
+}
+
+fn walk_fn(acc: Acc, kind: SiteKind, f: ast.FnDecl) -> Unit / Mut {
+  note_fn(acc, kind, f)
+  walk_expr(acc, f.fn_body)
+}
+
+fn walk_stmts(acc: Acc, stmts: List[ast.Stmt]) -> Unit / Mut {
+  stmts.for_each(s => match s {
+    .SLet(_, pat, typ, init, _) => {
+      note_let(acc, pat, typ)
+      walk_expr(acc, init)
+    },
+    .SLocalFn(f) => walk_fn(acc, .SiteLocalFn, f),
+    .SImport(_) => unit,
+    .SDefer(body, _) => walk_expr(acc, body),
+    .SUse(_, rhs, _) => walk_expr(acc, rhs),
+    .SExpr(e) => walk_expr(acc, e)
+  })
+}
+
+fn walk_opt(acc: Acc, e: Option[ast.Expr]) -> Unit / Mut = match e {
+  .Some(x) => walk_expr(acc, x),
+  .None => unit
+}
+
+fn walk_expr(acc: Acc, e: ast.Expr) -> Unit / Mut {
+  match e.node {
+    .ELit(_) => unit,
+    .EVar(_) => unit,
+    .EContinue => unit,
+    .ETuple(xs) => xs.for_each(x => walk_expr(acc, x)),
+    .ETemplate(xs) => xs.for_each(x => walk_expr(acc, x)),
+    .EList(xs) => xs.for_each(x => walk_expr(acc, x)),
+    .EShow(x) => walk_expr(acc, x),
+    .ETupleProj(x, _) => walk_expr(acc, x),
+    .EUnary(_, x) => walk_expr(acc, x),
+    .EAwait(x) => walk_expr(acc, x),
+    .ETry(x) => walk_expr(acc, x),
+    .EField(x, _) => walk_expr(acc, x),
+    .EUnsafe(x) => walk_expr(acc, x),
+    .ERecover(x) => walk_expr(acc, x),
+    .ELoop(x) => walk_expr(acc, x),
+    .EVariant(_, _, args) => match args {
+      .Some(xs) => xs.for_each(x => walk_expr(acc, x)),
+      .None => unit
+    },
+    .EBinary(_, a, b) => { walk_expr(acc, a); walk_expr(acc, b) },
+    .EAssign(a, b) => { walk_expr(acc, a); walk_expr(acc, b) },
+    .EIndex(a, b) => { walk_expr(acc, a); walk_expr(acc, b) },
+    .ECall(callee, _, args) => {
+      walk_expr(acc, callee)
+      args.for_each(arg => match arg {
+        .ArgExpr(x) => walk_expr(acc, x),
+        .ArgUsing(_, _, _) => unit
+      })
+    },
+    .ECopy(b, upds) => {
+      walk_expr(acc, b)
+      upds.for_each(u => walk_expr(acc, u.1))
+    },
+    .ETrailing(target, _, body) => {
+      walk_expr(acc, target)
+      walk_stmts(acc, body)
+    },
+    .ELambda(_, body) => walk_expr(acc, body),
+    .EBlock(stmts) => walk_stmts(acc, stmts),
+    .EIf(c, th, el) => {
+      walk_expr(acc, c)
+      walk_expr(acc, th)
+      walk_opt(acc, el)
+    },
+    .EWhile(c, body) => { walk_expr(acc, c); walk_expr(acc, body) },
+    .EBreak(x) => walk_opt(acc, x),
+    .EReturn(x) => walk_opt(acc, x),
+    .EMatch(scrut, arms) => {
+      walk_expr(acc, scrut)
+      arms.for_each(arm => {
+        walk_opt(acc, arm.arm_guard)
+        walk_expr(acc, arm.arm_body)
+      })
+    }
+  }
+}
+
+// Collect every return-type-less function and unannotated simple `let` of a
+// parsed module, with the checker's inferred types. Source order.
+pub fn collect(file: ast.File, chk: checker.Checked) -> Sites / Mut {
+  let acc = Acc(MutList[RetSite].new(), MutList[LetSite].new(), chk.chk_annotations)
+  file.f_decls.for_each(d => match d {
+    .DFn(f) => walk_fn(acc, .SiteFn, f),
+    .DConst(_, _, _, _, init, _) => walk_expr(acc, init),
+    .DRecord(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => walk_fn(acc, .SiteMethod, m)),
+    .DClass(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => walk_fn(acc, .SiteMethod, m)),
+    .DEnum(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => walk_fn(acc, .SiteMethod, m)),
+    .DWitness(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => walk_fn(acc, .SiteMethod, m)),
+    .DExtension(_, _, _, _, _, ms, _) => ms.for_each(m => walk_fn(acc, .SiteMethod, m)),
+    .DInterface(_, _, _, _, _, _) => unit,
+    .DConstraint(_, _, _, _, _, _, _) => unit
+  })
+  Sites(acc.rets.snapshot(), acc.lets.snapshot())
+}
+
+// ---- Token anchoring -------------------------------------------------------
+
+fn first_token_from(tokens: List[lexer.Token], off: Int) -> Int / {} {
+  let mut lo = 0
+  let mut hi = tokens.len
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if tokens[mid].at.start < off { lo = mid + 1 } else { hi = mid }
+  }
+  lo
+}
+
+// Byte offset just after the `)` that closes the parameter list of the function
+// whose name token ends at `name_at.stop`. `None` when the shape is unexpected
+// (an existing `->`, no parameter list, unbalanced parentheses).
+pub fn ret_insert_offset(tokens: List[lexer.Token], name_at: diag.Span) -> Option[Int] / {} {
+  let mut i = first_token_from(tokens, name_at.stop)
+  let mut opened = false
+  while i < tokens.len && !opened {
+    match tokens[i].kind {
+      .Sym("(") => opened = true,
+      .Sym("[") => i = i + 1,
+      .Sym("]") => i = i + 1,
+      .Id(_) => i = i + 1,
+      .Sym(":") => i = i + 1,
+      .Sym(",") => i = i + 1,
+      .Sym("+") => i = i + 1,
+      .Newline => i = i + 1,
+      _ => return .None
+    }
+  }
+  if !opened { return .None }
+  let mut depth = 0
+  while i < tokens.len {
+    match tokens[i].kind {
+      .Sym("(") => depth = depth + 1,
+      .Sym(")") => {
+        depth = depth - 1
+        if depth == 0 {
+          if i + 1 < tokens.len && tokens[i + 1].kind == lexer.TokKind.Sym("->") { return .None }
+          return .Some(tokens[i].at.stop)
+        }
+      },
+      .Eof => return .None,
+      _ => unit
+    }
+    i = i + 1
+  }
+  .None
+}
+
+// ---- Type rendering --------------------------------------------------------
+
+fn has_dollar(s: String) -> Bool / {} {
+  let b = s.bytes()
+  let mut i = 0
+  while i < b.len {
+    if b[i] == 36 { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn short_list(xs: List[t.Ty]) -> String / {} = xs.map(x => short_text(x)).join(", ")
+
+// Like `t.show_ty` but with package-local nominal names (`Point`, not
+// `app@0.1.0::main.Point`); function types keep the checker's rendering.
+fn short_text(ty: t.Ty) -> String / {} = match ty {
+  .TUnit => "Unit",
+  .TBool => "Bool",
+  .TInt => "Int",
+  .TFloat => "Float",
+  .TRune => "Rune",
+  .TString => "String",
+  .TBytes => "Bytes",
+  .TRange => "Range",
+  .TFailure => "Failure",
+  .TNever => "Never",
+  .TU8x16 => "U8x16",
+  .TI32x4 => "I32x4",
+  .TI64x2 => "I64x2",
+  .TF64x2 => "F64x2",
+  .TVar(v) => v,
+  .TOption(a) => "Option[${short_text(a)}]",
+  .TList(a) => "List[${short_text(a)}]",
+  .TSet(a) => "Set[${short_text(a)}]",
+  .TMutList(a) => "MutList[${short_text(a)}]",
+  .TMutSet(a) => "MutSet[${short_text(a)}]",
+  .TAtomic(a) => "Atomic[${short_text(a)}]",
+  .TMutex(a) => "Mutex[${short_text(a)}]",
+  .TChannel(a) => "Channel[${short_text(a)}]",
+  .TTask(a) => "Task[${short_text(a)}]",
+  .TResult(a, b) => "Result[${short_text(a)}, ${short_text(b)}]",
+  .TMap(a, b) => "Map[${short_text(a)}, ${short_text(b)}]",
+  .TMutMap(a, b) => "MutMap[${short_text(a)}, ${short_text(b)}]",
+  .TTuple(items) => "(${short_list(items)})",
+  .TNominal(name, args) => if args.len == 0 { symbol.local_name(name) }
+    else { "${symbol.local_name(name)}[${short_list(args)}]" },
+  .TFn(_, _, _, _) => t.show_ty(ty)
+}
+
+// Display text for an inlay hint / lint report: the checker's types with short
+// nominal names, unless the type still contains an unresolved inference variable.
+pub fn hint_type_text(ty: t.Ty) -> Option[String] / {} {
+  let s = short_text(ty)
+  if has_dollar(s) { .None } else { .Some(s) }
+}
+
+fn is_plain_ident(s: String) -> Bool / {} {
+  let b = s.bytes()
+  if b.len == 0 { return false }
+  if b[0] >= 48 && b[0] <= 57 { return false }
+  let mut i = 0
+  while i < b.len {
+    let c = b[i]
+    let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    if !ok { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn fix_texts(xs: List[t.Ty], cat: t.Catalog) -> Option[String] / {} {
+  let mut ok = true
+  let parts = List[String].build { out =>
+    let mut i = 0
+    while i < xs.len {
+      match fix_type_text(xs[i], cat) {
+        .Some(s) => out.push(s),
+        .None => ok = false
+      }
+      i = i + 1
+    }
+  }
+  if ok { .Some(parts.join(", ")) } else { .None }
+}
+
+fn fix_wrap(head: String, args: List[t.Ty], cat: t.Catalog) -> Option[String] / {} =
+  match fix_texts(args, cat) {
+    .Some(s) => .Some("${head}[${s}]"),
+    .None => .None
+  }
+
+// Source text of `ty` when it can be written verbatim in this module with no
+// ambiguity: scalars, std containers and nominal types declared in the module
+// itself. Everything else (type variables, function types, `Never`, foreign
+// nominals that may need an import or alias, concurrency handles) is not
+// auto-fixable.
+pub fn fix_type_text(ty: t.Ty, cat: t.Catalog) -> Option[String] / {} = match ty {
+  .TUnit => .Some("Unit"),
+  .TBool => .Some("Bool"),
+  .TInt => .Some("Int"),
+  .TFloat => .Some("Float"),
+  .TRune => .Some("Rune"),
+  .TString => .Some("String"),
+  .TBytes => .Some("Bytes"),
+  .TU8x16 => .Some("U8x16"),
+  .TI32x4 => .Some("I32x4"),
+  .TI64x2 => .Some("I64x2"),
+  .TF64x2 => .Some("F64x2"),
+  .TOption(a) => fix_wrap("Option", [a], cat),
+  .TList(a) => fix_wrap("List", [a], cat),
+  .TSet(a) => fix_wrap("Set", [a], cat),
+  .TMutList(a) => fix_wrap("MutList", [a], cat),
+  .TMutSet(a) => fix_wrap("MutSet", [a], cat),
+  .TResult(a, b) => fix_wrap("Result", [a, b], cat),
+  .TMap(a, b) => fix_wrap("Map", [a, b], cat),
+  .TMutMap(a, b) => fix_wrap("MutMap", [a, b], cat),
+  .TTuple(items) => if items.len >= 2 {
+    match fix_texts(items, cat) {
+      .Some(s) => .Some("(${s})"),
+      .None => .None
+    }
+  } else { .None },
+  .TNominal(name, args) => {
+    let disp = symbol.local_name(name)
+    if cat.cat_local_decls.contains(name) && is_plain_ident(disp) {
+      if args.len == 0 { .Some(disp) } else { fix_wrap(disp, args, cat) }
+    } else { .None }
+  },
+  .TRange => .None,
+  .TFailure => .None,
+  .TNever => .None,
+  .TVar(_) => .None,
+  .TAtomic(_) => .None,
+  .TMutex(_) => .None,
+  .TChannel(_) => .None,
+  .TTask(_) => .None,
+  .TFn(_, _, _, _) => .None
+}
+
+// ---- Inlay hints -----------------------------------------------------------
+
+fn in_range(off: Int, lo: Int, hi: Int) -> Bool / {} = off >= lo && off <= hi
+
+fn merge_hints(a: List[Hint], b: List[Hint]) -> List[Hint] / {} = List[Hint].build { out =>
+  let mut i = 0
+  let mut j = 0
+  while i < a.len || j < b.len {
+    if j >= b.len || (i < a.len && a[i].h_offset <= b[j].h_offset) {
+      out.push(a[i])
+      i = i + 1
+    } else {
+      out.push(b[j])
+      j = j + 1
+    }
+  }
+}
+
+// Inferred-type hints for unannotated `let` bindings (`: T` after the name) and
+// unannotated function/method return types (`-> T` after the parameter list)
+// whose anchor lies in the byte range [lo, hi]. Pure over already-checked data.
+pub fn hints_in_range(source: String, text: String, file: ast.File, chk: checker.Checked,
+    lo: Int, hi: Int) -> List[Hint] / Mut {
+  let sites = collect(file, chk)
+  let let_hints = List[Hint].build { out =>
+    sites.lets.for_each(l => match l.ls_ty {
+      .Some(ty) => match hint_type_text(ty) {
+        .Some(s) => if in_range(l.ls_at.stop, lo, hi) { out.push(Hint(l.ls_at.stop, ": ${s}", false)) },
+        .None => unit
+      },
+      .None => unit
+    })
+  }
+  let wanted = List[RetSite].build { out =>
+    sites.rets.for_each(r => if r.rs_sig_at.stop >= lo && r.rs_name_at.stop <= hi { out.push(r) })
+  }
+  if wanted.len == 0 { return let_hints }
+  let tokens = match lexer.lex(source, text) {
+    .Ok(ts) => ts,
+    .Err(_) => return let_hints
+  }
+  let ret_hints = List[Hint].build { out =>
+    wanted.for_each(r => match r.rs_ty {
+      .Some(ty) => match hint_type_text(ty) {
+        .Some(s) => match ret_insert_offset(tokens, r.rs_name_at) {
+          .Some(off) => if in_range(off, lo, hi) { out.push(Hint(off, "-> ${s}", true)) },
+          .None => unit
+        },
+        .None => unit
+      },
+      .None => unit
+    })
+  }
+  merge_hints(ret_hints, let_hints)
+}

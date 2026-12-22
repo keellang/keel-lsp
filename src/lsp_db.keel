@@ -1,0 +1,1566 @@
+package keel_lsp version "1.0.0"
+module lsp_db
+
+import package std module path
+import package keel_compiler module support.blake256
+import package keel_compiler module support.diag
+import package keel_compiler module support.ordered_map as order
+import package keel_compiler module support.query_db as qdb
+import package keel_compiler module syntax.ast
+import package keel_compiler module syntax.desugar
+import package keel_compiler module syntax.dump
+import package keel_compiler module syntax.parser
+import package keel_compiler module pkg.mod_graph as graph
+import package keel_compiler module pkg.resolved_graph as rg
+import package keel_compiler module check.annotations as ann
+import package keel_compiler module check.checker
+import package keel_compiler module check.module_env
+import package keel_compiler module check.sig_fingerprint as fp
+import package keel_compiler module check.sig_types as st
+import package keel_compiler module check.test_check
+import package keel_compiler module check.types as ty
+import module lsp_db_fs as fs
+import module lsp_index as idx
+import module lsp_index_fmt as fmt
+import module lsp_sigs as sigs
+
+pub record HoverInfo(hover_markdown: String, hover_span: diag.Span)
+pub record DefinitionInfo(def_uri: String, def_span: diag.Span)
+
+pub record WsModMeta(
+  wm_id: graph.ModId,
+  wm_file: String,
+  wm_uri: String,
+  wm_deps: List[graph.ModId],
+  wm_dep_keys: List[(graph.ModId, String)]
+)
+
+pub record ScopedAlias(
+  sa_alias: String,
+  sa_dep_id: graph.ModId,
+  sa_dep_k: String,
+  sa_scope: Option[diag.Span],
+  sa_decl_start: Int
+)
+
+pub record PkgSnapshot(
+  snap_ws: String,
+  snap_fp: String,
+  snap_manifests: List[String],
+  snap_git_dirs: List[String],
+  snap_rg: Option[rg.ResolvedGraph]
+)
+
+pub class DocEntry(
+  q: qdb.QueryDb,
+  mut last_synced_rev: Int,
+  mut last_good_ast: Option[ast.File],
+  mut last_good_index: Option[(ast.File, idx.Index)],
+  mut last_good_checked: Option[checker.Checked],
+  mut parse_res: Option[Result[ast.File, diag.Diag]],
+  mut desugar_res: Option[Result[ast.File, diag.Diag]],
+  mut index_res: Option[Result[idx.Index, diag.Diag]],
+  mut check_res: Option[Result[checker.Checked, diag.Diag]]
+)
+
+pub class LspDb(
+  docs: MutMap[String, DocEntry],
+  mut rev: Int,
+  mut workspace_root: Option[String],
+  ws_qdb: qdb.QueryDb,
+  open_overlays: MutMap[String, (String, String)],
+  ws_mod_map: MutMap[String, (String, String)],
+  ws_last_meta: MutMap[String, WsModMeta],
+  ws_last_aliases: MutMap[String, List[ScopedAlias]],
+  mut ws_canon_rev: Int,
+  ws_canon_cache: MutMap[String, String],
+  mut ws_pkg_snapshots: MutMap[String, PkgSnapshot],
+  mut frozen_loader: Option[fn(String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut}],
+  ws_parse_cache: MutMap[String, Result[ast.File, diag.Diag]],
+  ws_desugar_cache: MutMap[String, Result[ast.File, diag.Diag]],
+  ws_index_cache: MutMap[String, Result[idx.Index, diag.Diag]],
+  ws_pub_sig_cache: MutMap[String, Result[st.PubSig, diag.Diag]],
+  ws_check_mod_cache: MutMap[String, Result[checker.CheckedModule, diag.Diag]],
+  ws_internal_sig_cache: MutMap[String, Result[st.InternalSig, diag.Diag]]
+)
+
+pub fn uri_to_path(uri: String) -> Option[String] / {} = fs.uri_to_path(uri)
+pub fn path_to_uri(p: String) -> String / {} = fs.path_to_uri(p)
+
+pub fn create() -> LspDb / Mut = LspDb(
+  MutMap[String, DocEntry].new(),
+  1,
+  .None,
+  qdb.create(),
+  MutMap[String, (String, String)].new(),
+  MutMap[String, (String, String)].new(),
+  MutMap[String, WsModMeta].new(),
+  MutMap[String, List[ScopedAlias]].new(),
+  0,
+  MutMap[String, String].new(),
+  MutMap[String, PkgSnapshot].new(),
+  .None,
+  MutMap[String, Result[ast.File, diag.Diag]].new(),
+  MutMap[String, Result[ast.File, diag.Diag]].new(),
+  MutMap[String, Result[idx.Index, diag.Diag]].new(),
+  MutMap[String, Result[st.PubSig, diag.Diag]].new(),
+  MutMap[String, Result[checker.CheckedModule, diag.Diag]].new(),
+  MutMap[String, Result[st.InternalSig, diag.Diag]].new()
+)
+
+pub fn set_frozen_loader(db: LspDb, loader: fn(String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut}) -> Unit / Mut {
+  db.frozen_loader = .Some(loader)
+}
+
+fn norm_path_key_db(db: LspDb, p: String) -> String / {IO, Mut} {
+  if db.ws_canon_rev != db.rev {
+    let keys = db.ws_canon_cache.entries().map(e => e.0)
+    keys.for_each(k => ignore(db.ws_canon_cache.remove(k)))
+    db.ws_canon_rev = db.rev
+  }
+  match db.ws_canon_cache.get(p) {
+    .Some(k) => k,
+    .None => {
+      let k = fs.norm_path_key(p)
+      ignore(db.ws_canon_cache.insert(p, k))
+      k
+    }
+  }
+}
+
+pub fn set_workspace_root(db: LspDb, root: Option[String]) -> Unit / {IO, Mut} {
+  let resolved: Option[String] = match root {
+    .None => .None,
+    .Some(p) => match graph.discover_workspace(p) {
+      .Ok(.Some(toml_path)) => .Some(path.dirname(toml_path)),
+      _ => .Some(p)
+    }
+  }
+  db.workspace_root = resolved
+  db.ws_pkg_snapshots = MutMap[String, PkgSnapshot].new()
+  db.rev = db.rev + 1
+}
+
+pub fn workspace_root(db: LspDb) -> Option[String] / {} = db.workspace_root
+
+pub fn open_doc_uris(db: LspDb) -> List[String] / {} = db.docs.entries().map(p => p.0)
+
+pub fn revision(db: LspDb) -> Int / {} = db.rev
+
+pub fn open_doc_count(db: LspDb) -> Int / {} = db.docs.len
+
+pub fn stats(db: LspDb) -> qdb.QueryStats / Mut {
+  let ws_s = qdb.stats(db.ws_qdb)
+  let mut computed = ws_s.computed
+  let mut verified_clean = ws_s.verified_clean
+  let mut early_cutoff = ws_s.early_cutoff
+  let events = MutList[(String, qdb.QueryStatus)].new()
+  ws_s.events.for_each(ev => events.push(ev))
+  db.docs.entries().for_each(p => {
+    let s = qdb.stats(p.1.q)
+    computed = computed + s.computed
+    verified_clean = verified_clean + s.verified_clean
+    early_cutoff = early_cutoff + s.early_cutoff
+    s.events.for_each(ev => events.push(ev))
+  })
+  qdb.QueryStats(db.rev, computed, verified_clean, early_cutoff, events.snapshot())
+}
+
+pub fn reset_stats(db: LspDb) -> Unit / Mut {
+  qdb.reset_stats(db.ws_qdb)
+  db.docs.entries().for_each(p => qdb.reset_stats(p.1.q))
+}
+
+fn find_colon(s: String) -> Option[Int] / {} {
+  let raw = s.bytes()
+  let mut i = 0
+  while i < raw.len {
+    if raw[i] == 58 { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn query_status(db: LspDb, key: String) -> Option[qdb.QueryStatus] / {IO, Mut} {
+  match qdb.query_status(db.ws_qdb, key) {
+    .Some(hit) => return .Some(hit),
+    .None => unit
+  }
+  match find_colon(key) {
+    .Some(colon) => {
+      let qname = fs.sub_str(key, 0, colon)
+      let suffix = fs.sub_str(key, colon + 1, key.byte_len())
+      match uri_to_path(suffix) {
+        .Some(p) => match qdb.query_status(db.ws_qdb, "${qname}:${norm_path_key_db(db, p)}") {
+          .Some(hit) => return .Some(hit),
+          .None => unit
+        },
+        .None => unit
+      }
+      match db.docs.get(suffix) {
+        .Some(entry) => match qdb.query_status(entry.q, key) {
+          .Some(hit) => return .Some(hit),
+          .None => unit
+        },
+        .None => unit
+      }
+    },
+    .None => unit
+  }
+  let entries = db.docs.entries()
+  let mut i = 0
+  while i < entries.len {
+    match qdb.query_status(entries[i].1.q, key) {
+      .Some(hit) => return .Some(hit),
+      .None => unit
+    }
+    i = i + 1
+  }
+  .None
+}
+
+fn src_key(id: String) -> String / {} = "source:${id}"
+fn meta_key(nk: String) -> String / {} = "ws_meta:${nk}"
+
+pub fn open_doc(db: LspDb, uri: String, text: String) -> Unit / {IO, Mut} {
+  let q = qdb.create()
+  db.rev = db.rev + 1
+  qdb.set_input(q, src_key(uri), text)
+  let entry = DocEntry(q, db.rev, .None, .None, .None, .None, .None, .None, .None)
+  ignore(db.docs.insert(uri, entry))
+  match uri_to_path(uri) {
+    .Some(p) => {
+      let nk = norm_path_key_db(db, p)
+      ignore(db.open_overlays.insert(nk, (uri, text)))
+      qdb.set_input(db.ws_qdb, src_key(nk), text)
+    },
+    .None => unit
+  }
+}
+
+pub fn change_doc(db: LspDb, uri: String, text: String) -> Unit / {IO, Mut} {
+  match db.docs.get(uri) {
+    .None => open_doc(db, uri, text),
+    .Some(entry) => {
+      let unchanged = match qdb.get_input_opt(entry.q, src_key(uri)) {
+        .Some(prev) => prev == text,
+        .None => false
+      }
+      if !unchanged {
+        db.rev = db.rev + 1
+        qdb.set_input(entry.q, src_key(uri), text)
+        entry.last_synced_rev = db.rev
+        match uri_to_path(uri) {
+          .Some(p) => {
+            let nk = norm_path_key_db(db, p)
+            ignore(db.open_overlays.insert(nk, (uri, text)))
+            qdb.set_input(db.ws_qdb, src_key(nk), text)
+          },
+          .None => unit
+        }
+      }
+    }
+  }
+}
+
+pub fn close_doc(db: LspDb, uri: String) -> Unit / {IO, Mut} {
+  if db.docs.contains(uri) {
+    ignore(db.docs.remove(uri))
+    db.rev = db.rev + 1
+  }
+  match uri_to_path(uri) {
+    .Some(p) => {
+      let nk = norm_path_key_db(db, p)
+      ignore(db.open_overlays.remove(nk))
+      match fs.read_disk_opt(p) {
+        .Some(disk_text) => qdb.set_input(db.ws_qdb, src_key(nk), disk_text),
+        .None => {
+          qdb.remove_input(db.ws_qdb, src_key(nk))
+          qdb.remove_input(db.ws_qdb, meta_key(nk))
+          ignore(db.ws_last_meta.remove(nk))
+          ignore(db.ws_last_aliases.remove(nk))
+        }
+      }
+    },
+    .None => unit
+  }
+}
+
+pub fn source_text(db: LspDb, uri: String) -> Option[String] / {IO, Mut} {
+  match db.docs.get(uri) {
+    .Some(entry) => match qdb.get_input_opt(entry.q, src_key(uri)) {
+      .Some(hit) => return .Some(hit),
+      .None => unit
+    },
+    .None => unit
+  }
+  match uri_to_path(uri) {
+    .Some(p) => {
+      let nk = norm_path_key_db(db, p)
+      match db.open_overlays.get(nk) {
+        .Some((_, txt)) => .Some(txt),
+        .None => fs.read_disk_opt(p)
+      }
+    },
+    .None => .None
+  }
+}
+
+fn ensure_synced(db: LspDb, entry: DocEntry) -> Unit / Mut {
+  if entry.last_synced_rev != db.rev {
+    qdb.set_input(entry.q, "workspace_rev:", db.rev.to_string())
+    entry.last_synced_rev = db.rev
+  }
+}
+
+fn digest_diag(d: diag.Diag) -> String / {} = "err:${blake256.hash_string(diag.format_diag(d))}"
+
+fn digest_ast(file: ast.File) -> String / {} = "ok:${blake256.hash_string(dump.fingerprint_file(file))}"
+
+fn digest_span(out: scoped mut Bytes, sp: diag.Span) -> Unit / {} {
+  out.push_string("${sp.source}:${sp.start}:${sp.stop}:${sp.line}:${sp.col};")
+}
+
+fn digest_checked(c: checker.Checked) -> String / {} {
+  let raw = Bytes.build { out =>
+    c.chk_hovers.for_each(p => { digest_span(out, p.0); out.push_string(p.1); out.push_byte(0) })
+    out.push_byte(1)
+    order.sorted_map_entries(c.chk_fn_effects).for_each(p => {
+      out.push_string("${p.0}=${ty.show_effs(p.1)}\n")
+    })
+    out.push_byte(2)
+    order.sorted_map_entries(c.chk_const_types).for_each(p => {
+      out.push_string("${p.0}=${ty.show_ty(p.1)}\n")
+    })
+    out.push_byte(3)
+    c.chk_type_arg_spans.for_each(sp => digest_span(out, sp))
+  }
+  "ok:${blake256.hash_bytes(raw)}"
+}
+
+fn digest_index(ix: idx.Index) -> String / {} {
+  let raw = Bytes.build { out =>
+    ix.all_defs.for_each(d => {
+      out.push_string("${d.def_name}|${d.def_detail}|")
+      digest_span(out, d.def_span)
+    })
+    out.push_byte(1)
+    ix.refs.for_each(r => {
+      digest_span(out, r.ref_span)
+      out.push_string(r.ref_target.def_name)
+      out.push_byte(0)
+    })
+  }
+  "ok:${blake256.hash_bytes(raw)}"
+}
+
+fn serialize_ws_meta(m: WsModMeta) -> String / {} {
+  let raw = Bytes.build { out =>
+    out.push_string("${m.wm_id.md_pkg.pk_name}|${m.wm_id.md_pkg.pk_version}|${m.wm_id.md_pkg.pk_root}|${m.wm_id.md_path.join(".")}|${m.wm_file}|${m.wm_uri}\n")
+    m.wm_deps.for_each(d => out.push_string("d:${d.md_pkg.pk_name}|${d.md_pkg.pk_version}|${d.md_pkg.pk_root}|${d.md_path.join(".")}\n"))
+    m.wm_dep_keys.for_each(p => out.push_string("k:${p.0.md_pkg.pk_root}|${p.0.md_path.join(".")}=${p.1}\n"))
+  }
+  blake256.hash_bytes(raw)
+}
+
+fn run_parse_entry(entry: DocEntry, uri: String) -> Result[ast.File, diag.Diag] / Mut {
+  ignore(qdb.memo_string(entry.q, "parse:${uri}", () => {
+    let src = qdb.get_input(entry.q, src_key(uri))
+    let res = parser.parse_file(uri, src)
+    entry.parse_res = .Some(res)
+    match res { .Ok(f) => digest_ast(f), .Err(d) => digest_diag(d) }
+  }))
+  match entry.parse_res {
+    .Some(.Ok(f)) => { entry.last_good_ast = .Some(f); .Ok(f) },
+    .Some(.Err(d)) => .Err(d),
+    .None => .Err(diag.Diag("E_INTERNAL", "missing parse cache", []))
+  }
+}
+
+fn run_desugar_entry(entry: DocEntry, uri: String) -> Result[ast.File, diag.Diag] / Mut {
+  ignore(qdb.memo_string(entry.q, "desugar:${uri}", () => {
+    let res = match run_parse_entry(entry, uri) {
+      .Ok(f) => desugar.desugar_file(f),
+      .Err(d) => .Err(d)
+    }
+    entry.desugar_res = .Some(res)
+    match res { .Ok(f) => digest_ast(f), .Err(d) => digest_diag(d) }
+  }))
+  match entry.desugar_res {
+    .Some(r) => r,
+    .None => .Err(diag.Diag("E_INTERNAL", "missing desugar cache", []))
+  }
+}
+
+fn run_index_entry(entry: DocEntry, uri: String) -> Result[idx.Index, diag.Diag] / Mut {
+  ignore(qdb.memo_string(entry.q, "index:${uri}", () => {
+    let res: Result[idx.Index, diag.Diag] = match run_parse_entry(entry, uri) {
+      .Ok(f) => .Ok(idx.build(f)),
+      .Err(d) => .Err(d)
+    }
+    entry.index_res = .Some(res)
+    match res { .Ok(ix) => digest_index(ix), .Err(d) => digest_diag(d) }
+  }))
+  match entry.index_res {
+    .Some(.Ok(ix)) => {
+      match entry.last_good_ast {
+        .Some(f) => { entry.last_good_index = .Some((f, ix)) },
+        .None => unit
+      }
+      .Ok(ix)
+    },
+    .Some(.Err(d)) => .Err(d),
+    .None => .Err(diag.Diag("E_INTERNAL", "missing index cache", []))
+  }
+}
+
+fn run_check_entry(entry: DocEntry, uri: String) -> Result[checker.Checked, diag.Diag] / Mut {
+  ignore(qdb.memo_string(entry.q, "check:${uri}", () => {
+    let res = match run_desugar_entry(entry, uri) {
+      .Ok(d) => checker.check_desugared(d),
+      .Err(e) => .Err(e)
+    }
+    entry.check_res = .Some(res)
+    match res { .Ok(c) => digest_checked(c), .Err(d) => digest_diag(d) }
+  }))
+  match entry.check_res {
+    .Some(.Ok(c)) => { entry.last_good_checked = .Some(c); .Ok(c) },
+    .Some(.Err(d)) => .Err(d),
+    .None => .Err(diag.Diag("E_INTERNAL", "missing check cache", []))
+  }
+}
+
+fn last_good_index_of(entry: DocEntry) -> Option[idx.Index] / Mut =
+  match (entry.last_good_index, entry.last_good_ast) {
+    (.Some((cached_ast, ix)), .Some(f)) if cached_ast == f => .Some(ix),
+    (_, .Some(f)) => {
+      let ix = idx.build(f)
+      entry.last_good_index = .Some((f, ix))
+      .Some(ix)
+    },
+    (.Some((_, ix)), .None) => .Some(ix),
+    (.None, .None) => .None
+  }
+
+fn ws_uri_for_path(db: LspDb, p: String) -> String / {IO, Mut} =
+  match db.open_overlays.get(norm_path_key_db(db, p)) {
+    .Some((u, _)) => u,
+    .None => path_to_uri(p)
+  }
+
+fn rewrite_diag_uris(db: LspDb, d: diag.Diag) -> diag.Diag / {IO, Mut} {
+  let locs = List[(String, diag.Span)].build { out =>
+    let mut i = 0
+    while i < d.locations.len {
+      let (lbl, sp) = d.locations[i]
+      let sp2 = if sp.source == "" || fs.starts_with(sp.source, "file://") {
+        sp
+      } else {
+        sp.copy(source = ws_uri_for_path(db, sp.source))
+      }
+      out.push((lbl, sp2))
+      i = i + 1
+    }
+  }
+  d.copy(locations = locs)
+}
+
+fn assoc_dep_key(dep_keys: List[(graph.ModId, String)], target: graph.ModId) -> Option[String] / {} {
+  let mut i = 0
+  while i < dep_keys.len {
+    if dep_keys[i].0 == target { return .Some(dep_keys[i].1) }
+    i = i + 1
+  }
+  .None
+}
+
+fn collect_import_scopes_stmts(blk_sp: diag.Span, acc: MutList[(Option[diag.Span], Int)], stmts: List[ast.Stmt]) -> Unit / Mut {
+  let mut i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .SImport(imp) => match imp.imp_kind {
+        .ImpExtension(_, _) => unit,
+        _ => acc.push((.Some(blk_sp), imp.imp_at.start))
+      },
+      .SLet(_, _, _, value, _) => collect_import_scopes_expr(acc, value),
+      .SLocalFn(f) => collect_import_scopes_expr(acc, f.fn_body),
+      .SDefer(blk, _) => collect_import_scopes_expr(acc, blk),
+      .SUse(_, rhs, _) => collect_import_scopes_expr(acc, rhs),
+      .SExpr(e) => collect_import_scopes_expr(acc, e)
+    }
+    i = i + 1
+  }
+}
+
+fn collect_import_scopes_expr(acc: MutList[(Option[diag.Span], Int)], e: ast.Expr) -> Unit / Mut {
+  match e.node {
+    .ELit(_) => unit, .EVar(_) => unit, .EContinue => unit,
+    .ETuple(xs) => xs.for_each(x => collect_import_scopes_expr(acc, x)),
+    .ETemplate(xs) => xs.for_each(x => collect_import_scopes_expr(acc, x)),
+    .EList(xs) => xs.for_each(x => collect_import_scopes_expr(acc, x)),
+    .EShow(x) => collect_import_scopes_expr(acc, x),
+    .ETupleProj(x, _) => collect_import_scopes_expr(acc, x),
+    .EUnary(_, x) => collect_import_scopes_expr(acc, x),
+    .EAwait(x) => collect_import_scopes_expr(acc, x),
+    .ETry(x) => collect_import_scopes_expr(acc, x),
+    .EField(x, _) => collect_import_scopes_expr(acc, x),
+    .EUnsafe(x) => collect_import_scopes_expr(acc, x),
+    .ERecover(x) => collect_import_scopes_expr(acc, x),
+    .ELoop(x) => collect_import_scopes_expr(acc, x),
+    .EVariant(_, _, args) => match args {
+      .Some(xs) => xs.for_each(x => collect_import_scopes_expr(acc, x)),
+      .None => unit
+    },
+    .EBinary(_, a, b) => { collect_import_scopes_expr(acc, a); collect_import_scopes_expr(acc, b) },
+    .EAssign(a, b) => { collect_import_scopes_expr(acc, a); collect_import_scopes_expr(acc, b) },
+    .EIndex(a, b) => { collect_import_scopes_expr(acc, a); collect_import_scopes_expr(acc, b) },
+    .ECall(callee, _, args) => {
+      collect_import_scopes_expr(acc, callee)
+      args.for_each(arg => match arg {
+        .ArgExpr(x) => collect_import_scopes_expr(acc, x),
+        .ArgUsing(_, _, _) => unit
+      })
+    },
+    .ECopy(b, upds) => {
+      collect_import_scopes_expr(acc, b)
+      upds.for_each(u => collect_import_scopes_expr(acc, u.1))
+    },
+    .ETrailing(target, _, body) => {
+      collect_import_scopes_expr(acc, target)
+      collect_import_scopes_stmts(e.at, acc, body)
+    },
+    .ELambda(_, body) => collect_import_scopes_expr(acc, body),
+    .EBlock(stmts) => collect_import_scopes_stmts(e.at, acc, stmts),
+    .EIf(c, th, el) => {
+      collect_import_scopes_expr(acc, c)
+      collect_import_scopes_expr(acc, th)
+      match el { .Some(x) => collect_import_scopes_expr(acc, x), .None => unit }
+    },
+    .EWhile(c, body) => { collect_import_scopes_expr(acc, c); collect_import_scopes_expr(acc, body) },
+    .EBreak(x) => match x { .Some(v) => collect_import_scopes_expr(acc, v), .None => unit },
+    .EReturn(x) => match x { .Some(v) => collect_import_scopes_expr(acc, v), .None => unit },
+    .EMatch(scrut, arms) => {
+      collect_import_scopes_expr(acc, scrut)
+      arms.for_each(arm => {
+        match arm.arm_guard { .Some(g) => collect_import_scopes_expr(acc, g), .None => unit }
+        collect_import_scopes_expr(acc, arm.arm_body)
+      })
+    }
+  }
+}
+
+fn collect_import_scopes(f: ast.File) -> List[(Option[diag.Span], Int)] / Mut {
+  let out = MutList[(Option[diag.Span], Int)].new()
+  f.f_imports.for_each(imp => match imp.imp_kind {
+    .ImpExtension(_, _) => unit,
+    _ => out.push((.None, imp.imp_at.start))
+  })
+  f.f_decls.for_each(d => match d {
+    .DFn(fnd) => collect_import_scopes_expr(out, fnd.fn_body),
+    .DConst(_, _, _, _, init, _) => collect_import_scopes_expr(out, init),
+    .DRecord(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => collect_import_scopes_expr(out, m.fn_body)),
+    .DClass(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => collect_import_scopes_expr(out, m.fn_body)),
+    .DEnum(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => collect_import_scopes_expr(out, m.fn_body)),
+    .DWitness(_, _, _, _, _, _, _, ms, _) => ms.for_each(m => collect_import_scopes_expr(out, m.fn_body)),
+    .DExtension(_, _, _, _, _, ms, _) => ms.for_each(m => collect_import_scopes_expr(out, m.fn_body)),
+    .DInterface(_, _, _, _, _, _) => unit,
+    .DConstraint(_, _, _, _, _, _, _) => unit
+  })
+  out.snapshot()
+}
+
+fn build_scoped_aliases(file: ast.File, deps: List[(graph.ModId, String, String)]) -> List[ScopedAlias] / Mut {
+  let scopes = collect_import_scopes(file)
+  if scopes.len == deps.len {
+    List[ScopedAlias].build { out =>
+      let mut i = 0
+      while i < deps.len {
+        let (sc, start) = scopes[i]
+        let (dep_id, alias, dep_k) = deps[i]
+        out.push(ScopedAlias(alias, dep_id, dep_k, sc, start))
+        i = i + 1
+      }
+    }
+  } else {
+    deps.map(d => ScopedAlias(d.1, d.0, d.2, .None, 0))
+  }
+}
+
+fn find_scoped_alias(aliases: List[ScopedAlias], offset: Int, name: String) -> Option[ScopedAlias] / {} {
+  let mut best_scoped: Option[ScopedAlias] = .None
+  let mut i = 0
+  while i < aliases.len {
+    let sa = aliases[i]
+    if sa.sa_alias == name {
+      match sa.sa_scope {
+        .Some(sp) if sp.start <= offset && offset <= sp.stop && sa.sa_decl_start <= offset => {
+          best_scoped = match best_scoped {
+            .None => .Some(sa),
+            .Some(prev) => match prev.sa_scope {
+              .Some(psp) => {
+                let len = sp.stop - sp.start
+                let plen = psp.stop - psp.start
+                if len < plen || (len == plen && sa.sa_decl_start >= prev.sa_decl_start) { .Some(sa) } else { best_scoped }
+              },
+              .None => .Some(sa)
+            }
+          }
+        },
+        _ => unit
+      }
+    }
+    i = i + 1
+  }
+  match best_scoped {
+    .Some(hit) => return .Some(hit),
+    .None => unit
+  }
+  i = 0
+  while i < aliases.len {
+    let sa = aliases[i]
+    if sa.sa_alias == name {
+      match sa.sa_scope { .None => return .Some(sa), .Some(_) => unit }
+    }
+    i = i + 1
+  }
+  .None
+}
+
+fn run_ws_parse(db: LspDb, nk: String) -> Result[ast.File, diag.Diag] / Mut {
+  ignore(qdb.memo_string(db.ws_qdb, "parse:${nk}", () => {
+    let res: Result[ast.File, diag.Diag] = match (qdb.get_input_opt(db.ws_qdb, meta_key(nk)), qdb.get_input_opt(db.ws_qdb, src_key(nk))) {
+      (.Some(_), .Some(src)) => {
+        let uri = match db.ws_last_meta.get(nk) { .Some(m) => m.wm_uri, .None => nk }
+        parser.parse_file(uri, src)
+      },
+      _ => .Err(diag.Diag("E_PACKAGE", "missing workspace module input for ${nk}", []))
+    }
+    ignore(db.ws_parse_cache.insert(nk, res))
+    match res { .Ok(f) => digest_ast(f), .Err(d) => digest_diag(d) }
+  }))
+  match db.ws_parse_cache.get(nk) {
+    .Some(r) => r,
+    .None => .Err(diag.Diag("E_INTERNAL", "missing ws parse cache", []))
+  }
+}
+
+fn run_ws_desugar(db: LspDb, nk: String) -> Result[ast.File, diag.Diag] / Mut {
+  ignore(qdb.memo_string(db.ws_qdb, "desugar:${nk}", () => {
+    let res = match run_ws_parse(db, nk) {
+      .Ok(f) => desugar.desugar_file(f),
+      .Err(d) => .Err(d)
+    }
+    ignore(db.ws_desugar_cache.insert(nk, res))
+    match res { .Ok(f) => digest_ast(f), .Err(d) => digest_diag(d) }
+  }))
+  match db.ws_desugar_cache.get(nk) {
+    .Some(r) => r,
+    .None => .Err(diag.Diag("E_INTERNAL", "missing ws desugar cache", []))
+  }
+}
+
+fn run_ws_index(db: LspDb, nk: String) -> Result[idx.Index, diag.Diag] / Mut {
+  ignore(qdb.memo_string(db.ws_qdb, "index:${nk}", () => {
+    let res: Result[idx.Index, diag.Diag] = match run_ws_parse(db, nk) {
+      .Ok(f) => .Ok(idx.build(f)),
+      .Err(d) => .Err(d)
+    }
+    ignore(db.ws_index_cache.insert(nk, res))
+    match res { .Ok(ix) => digest_index(ix), .Err(d) => digest_diag(d) }
+  }))
+  match db.ws_index_cache.get(nk) {
+    .Some(r) => r,
+    .None => .Err(diag.Diag("E_INTERNAL", "missing ws index cache", []))
+  }
+}
+
+fn resolve_dep_keys(mu: graph.ModUnit, dep_keys: List[(graph.ModId, String)]) -> Result[List[(graph.ModId, String, String)], diag.Diag] / {} {
+  let raw = module_env.resolve_dep_sigs(mu, dep_id => assoc_dep_key(dep_keys, dep_id))?
+  let mut missing: Option[diag.Diag] = .None
+  let res = List[(graph.ModId, String, String)].build { out =>
+    let mut i = 0
+    while i < raw.len {
+      let (dep_id, alias, opt_k) = raw[i]
+      match opt_k {
+        .Some(k) => out.push((dep_id, alias, k)),
+        .None => {
+          missing = .Some(diag.Diag("E_IMPORT", "missing dependency key for module ${dep_id.md_path.join(".")}", []))
+          break
+        }
+      }
+      i = i + 1
+    }
+  }
+  match missing { .Some(d) => .Err(d), .None => .Ok(res) }
+}
+
+fn run_ws_pub_sig(db: LspDb, nk: String) -> Result[st.PubSig, diag.Diag] / Mut {
+  ignore(qdb.memo_string(db.ws_qdb, "pub_sig:${nk}", () => {
+    let res: Result[st.PubSig, diag.Diag] = match (qdb.get_input_opt(db.ws_qdb, meta_key(nk)), qdb.get_input_opt(db.ws_qdb, src_key(nk)), db.ws_last_meta.get(nk)) {
+      (.Some(_), .Some(src), .Some(meta)) => match run_ws_parse(db, nk) {
+        .Err(d) => .Err(d),
+        .Ok(file) => match run_ws_desugar(db, nk) {
+          .Err(d) => .Err(d),
+          .Ok(desugared) => {
+            let mu = graph.ModUnit(meta.wm_id, meta.wm_file, src, file, meta.wm_deps)
+            match resolve_dep_keys(mu, meta.wm_dep_keys) {
+              .Err(d) => .Err(d),
+              .Ok(deps) => {
+                let mut header_count = 0
+                file.f_imports.for_each(imp => match imp.imp_kind {
+                  .ImpExtension(_, _) => unit,
+                  _ => { header_count = header_count + 1 }
+                })
+                let mut dep_err: Option[diag.Diag] = .None
+                let imported_pubs = Map[String, st.PubSig].build { out =>
+                  let mut i = 0
+                  let lim = if header_count < deps.len { header_count } else { deps.len }
+                  while i < lim {
+                    let (_, alias, dep_k) = deps[i]
+                    match run_ws_pub_sig(db, dep_k) {
+                      .Ok(ps) => ignore(out.insert(alias, ps)),
+                      .Err(d) => { dep_err = .Some(d); break }
+                    }
+                    i = i + 1
+                  }
+                }
+                match dep_err {
+                  .Some(d) => .Err(d),
+                  .None => module_env.extract_pub_sig(imported_pubs, meta.wm_id, desugared)
+                }
+              }
+            }
+          }
+        }
+      },
+      _ => .Err(diag.Diag("E_PACKAGE", "missing workspace module input for ${nk}", []))
+    }
+    ignore(db.ws_pub_sig_cache.insert(nk, res))
+    match res { .Ok(ps) => "ok:${module_env.digest_pub_sig(ps)}", .Err(d) => digest_diag(d) }
+  }))
+  match db.ws_pub_sig_cache.get(nk) {
+    .Some(r) => r,
+    .None => .Err(diag.Diag("E_INTERNAL", "missing ws pub_sig cache", []))
+  }
+}
+
+fn run_ws_check_mod(db: LspDb, nk: String) -> Result[checker.CheckedModule, diag.Diag] / Mut {
+  ignore(qdb.memo_string(db.ws_qdb, "check_mod:${nk}", () => {
+    let res: Result[checker.CheckedModule, diag.Diag] = match (qdb.get_input_opt(db.ws_qdb, meta_key(nk)), qdb.get_input_opt(db.ws_qdb, src_key(nk)), db.ws_last_meta.get(nk)) {
+      (.Some(_), .Some(src), .Some(meta)) => match run_ws_parse(db, nk) {
+        .Err(d) => .Err(d),
+        .Ok(file) => match run_ws_desugar(db, nk) {
+          .Err(d) => .Err(d),
+          .Ok(desugared) => {
+            let mu = graph.ModUnit(meta.wm_id, meta.wm_file, src, file, meta.wm_deps)
+            match resolve_dep_keys(mu, meta.wm_dep_keys) {
+              .Err(d) => .Err(d),
+              .Ok(deps) => {
+                ignore(db.ws_last_aliases.insert(nk, build_scoped_aliases(file, deps)))
+                let mut dep_err: Option[diag.Diag] = .None
+                let imported_pubs = MutList[(String, st.PubSig)].new()
+                let imported_internals = MutList[(String, st.InternalSig)].new()
+                let mut i = 0
+                while i < deps.len {
+                  let (dep_id, alias, dep_k) = deps[i]
+                  match run_ws_pub_sig(db, dep_k) {
+                    .Ok(ps) => imported_pubs.push((alias, ps)),
+                    .Err(d) => { dep_err = .Some(d); break }
+                  }
+                  if dep_id.md_pkg.pk_root == meta.wm_id.md_pkg.pk_root {
+                    match run_ws_internal_sig(db, dep_k) {
+                      .Ok(isig) => imported_internals.push((alias, isig)),
+                      .Err(d) => { dep_err = .Some(d); break }
+                    }
+                  }
+                  i = i + 1
+                }
+                match dep_err {
+                  .Some(d) => .Err(d),
+                  .None => checker.check_module(imported_pubs.snapshot(), imported_internals.snapshot(), mu, desugared)
+                }
+              }
+            }
+          }
+        }
+      },
+      _ => .Err(diag.Diag("E_PACKAGE", "missing workspace module input for ${nk}", []))
+    }
+    ignore(db.ws_check_mod_cache.insert(nk, res))
+    match res {
+      .Ok(cm) => {
+        let isig_d = fp.internal_sig_digest(cm.cm_id.md_pkg.pk_name, cm.cm_id.md_pkg.pk_version, cm.cm_internal_sig)
+        "ok:${blake256.hash_string("${digest_checked(cm.cm_checked)}|${module_env.digest_pub_sig(cm.cm_pub_sig)}|${isig_d}")}"
+      },
+      .Err(d) => digest_diag(d)
+    }
+  }))
+  match db.ws_check_mod_cache.get(nk) {
+    .Some(r) => r,
+    .None => .Err(diag.Diag("E_INTERNAL", "missing ws check_mod cache", []))
+  }
+}
+
+fn run_ws_internal_sig(db: LspDb, nk: String) -> Result[st.InternalSig, diag.Diag] / Mut {
+  ignore(qdb.memo_string(db.ws_qdb, "internal_sig:${nk}", () => {
+    let res: Result[(graph.ModId, st.InternalSig), diag.Diag] = match run_ws_check_mod(db, nk) {
+      .Ok(cm) => .Ok((cm.cm_id, cm.cm_internal_sig)),
+      .Err(d) => .Err(d)
+    }
+    match res {
+      .Ok((id, isig)) => {
+        ignore(db.ws_internal_sig_cache.insert(nk, .Ok(isig)))
+        "ok:${fp.internal_sig_digest(id.md_pkg.pk_name, id.md_pkg.pk_version, isig)}"
+      },
+      .Err(d) => {
+        ignore(db.ws_internal_sig_cache.insert(nk, .Err(d)))
+        digest_diag(d)
+      }
+    }
+  }))
+  match db.ws_internal_sig_cache.get(nk) {
+    .Some(r) => r,
+    .None => .Err(diag.Diag("E_INTERNAL", "missing ws internal_sig cache", []))
+  }
+}
+
+enum WsSyncResult { WsReady(nk: String), WsDiag(d: diag.Diag), WsFallback }
+
+fn workspace_resolved_graph(db: LspDb, project_root: String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut} {
+  let canon_ws = norm_path_key_db(db, project_root)
+  match db.ws_pkg_snapshots.get(canon_ws) {
+    .Some(snap) if fs.fingerprint_ws_pkg_files(project_root, snap.snap_manifests, snap.snap_git_dirs) == snap.snap_fp =>
+      return .Ok(snap.snap_rg),
+    _ => unit
+  }
+  let rg_opt: Option[rg.ResolvedGraph] = match db.frozen_loader {
+    .Some(loader) => loader(project_root)?,
+    .None => .None
+  }
+  let (watched_m, watched_g) = fs.watched_paths_of_rg(p => norm_path_key_db(db, p), project_root, rg_opt)
+  let snap_fp = fs.fingerprint_ws_pkg_files(project_root, watched_m, watched_g)
+  ignore(db.ws_pkg_snapshots.insert(canon_ws, PkgSnapshot(canon_ws, snap_fp, watched_m, watched_g, rg_opt)))
+  .Ok(rg_opt)
+}
+
+fn current_overlay_map(db: LspDb) -> Map[String, String] / {} =
+  Map[String, String].build { out =>
+    db.open_overlays.entries().for_each(p => ignore(out.insert(p.0, p.1.1)))
+  }
+
+fn mod_id_str(id: graph.ModId) -> String / {} =
+  "${id.md_pkg.pk_name}\u{0000}${id.md_pkg.pk_version}\u{0000}${id.md_pkg.pk_root}\u{0000}${id.md_path.join("\u{0000}")}"
+
+fn mod_triple_key(pkg: String, ver: String, mod_path: List[String]) -> String / {} =
+  "${pkg}\u{0000}${ver}\u{0000}${mod_path.join("\u{0000}")}"
+
+fn sync_workspace_for_uri(db: LspDb, uri: String) -> WsSyncResult / {IO, Mut} {
+  match (db.workspace_root, uri_to_path(uri)) {
+    (.Some(_), .Some(fpath)) => {
+      let project_root = match fs.owning_pkg_root(fpath) {
+        .Some(p) => p,
+        .None => return .WsFallback
+      }
+      let resolved = match workspace_resolved_graph(db, project_root) {
+        .Ok(r) => r,
+        .Err(d) => return if d.code == "E_PACKAGE" { .WsFallback } else { .WsDiag(rewrite_diag_uris(db, d)) }
+      }
+      let overlays = current_overlay_map(db)
+      match graph.load_closure_for_file_with_overlays(project_root, fpath, .None, resolved, overlays) {
+        .Err(d) => {
+          let fnk = norm_path_key_db(db, fpath)
+          ignore(db.ws_last_meta.remove(fnk))
+          ignore(db.ws_last_aliases.remove(fnk))
+          if d.code == "E_PACKAGE" { .WsFallback } else { .WsDiag(rewrite_diag_uris(db, d)) }
+        },
+        .Ok(g) => {
+          let id_to_nk = MutMap[String, String].new()
+          let mut i = 0
+          while i < g.mg_order.len {
+            let mu = g.mg_order[i]
+            let nk = norm_path_key_db(db, mu.mu_file)
+            let u = ws_uri_for_path(db, mu.mu_file)
+            ignore(id_to_nk.insert(mod_id_str(mu.mu_id), nk))
+            ignore(db.ws_mod_map.insert(mod_triple_key(mu.mu_id.md_pkg.pk_name, mu.mu_id.md_pkg.pk_version, mu.mu_id.md_path), (nk, u)))
+            i = i + 1
+          }
+          i = 0
+          while i < g.mg_order.len {
+            let mu = g.mg_order[i]
+            let nk = norm_path_key_db(db, mu.mu_file)
+            let u = ws_uri_for_path(db, mu.mu_file)
+            let dep_keys = List[(graph.ModId, String)].build { out =>
+              mu.mu_deps.for_each(dep_id => match id_to_nk.get(mod_id_str(dep_id)) {
+                .Some(dk) => out.push((dep_id, dk)),
+                .None => unit
+              })
+            }
+            let meta = WsModMeta(mu.mu_id, mu.mu_file, u, mu.mu_deps, dep_keys)
+            ignore(db.ws_last_meta.insert(nk, meta))
+            match resolve_dep_keys(mu, dep_keys) {
+              .Ok(deps) => ignore(db.ws_last_aliases.insert(nk, build_scoped_aliases(mu.mu_ast, deps))),
+              .Err(_) => unit
+            }
+            qdb.set_input(db.ws_qdb, src_key(nk), mu.mu_source)
+            qdb.set_input(db.ws_qdb, meta_key(nk), serialize_ws_meta(meta))
+            i = i + 1
+          }
+          .WsReady(norm_path_key_db(db, fpath))
+        }
+      }
+    },
+    _ => .WsFallback
+  }
+}
+
+pub fn diagnostics(db: LspDb, uri: String) -> List[diag.Diag] / {IO, Mut} =
+  match sync_workspace_for_uri(db, uri) {
+    .WsReady(nk) => {
+      let is_test_file = match uri_to_path(uri) {
+        .Some(fpath) => fs.ends_with(path.basename(fpath), "_test.keel"),
+        .None => false
+      }
+      match run_ws_check_mod(db, nk) {
+        .Err(d) => [rewrite_diag_uris(db, d)],
+        .Ok(cm) => {
+          if is_test_file {
+            match test_check.collect_and_validate(cm.cm_id, cm.cm_desugared, cm.cm_pub_sig, cm.cm_internal_sig) {
+              .Err(d) => [rewrite_diag_uris(db, d)],
+              .Ok(_) => []
+            }
+          } else { [] }
+        }
+      }
+    },
+    .WsDiag(d) => [d],
+    .WsFallback => match db.docs.get(uri) {
+      .None => [],
+      .Some(entry) => {
+        ensure_synced(db, entry)
+        match run_check_entry(entry, uri) {
+          .Ok(_) => [],
+          .Err(d) => [d]
+        }
+      }
+    }
+  }
+
+pub fn document_symbols(db: LspDb, uri: String) -> List[idx.DocSymbol] / {IO, Mut} =
+  match sync_workspace_for_uri(db, uri) {
+    .WsReady(nk) => match run_ws_index(db, nk) { .Ok(ix) => ix.doc_symbols, .Err(_) => [] },
+    _ => match db.docs.get(uri) {
+      .None => [],
+      .Some(entry) => {
+        ensure_synced(db, entry)
+        match run_index_entry(entry, uri) { .Ok(ix) => ix.doc_symbols, .Err(_) => [] }
+      }
+    }
+  }
+
+fn checked_opt_entry(db: LspDb, entry: DocEntry, uri: String) -> Option[checker.Checked] / Mut {
+  ensure_synced(db, entry)
+  match run_check_entry(entry, uri) { .Ok(c) => .Some(c), .Err(_) => .None }
+}
+
+fn index_opt_entry(db: LspDb, entry: DocEntry, uri: String) -> Option[idx.Index] / Mut {
+  ensure_synced(db, entry)
+  match run_index_entry(entry, uri) { .Ok(ix) => .Some(ix), .Err(_) => .None }
+}
+
+fn checked_opt(db: LspDb, uri: String) -> Option[checker.Checked] / {IO, Mut} =
+  match sync_workspace_for_uri(db, uri) {
+    .WsReady(nk) => match run_ws_check_mod(db, nk) { .Ok(cm) => .Some(cm.cm_checked), .Err(_) => .None },
+    .WsDiag(_) => .None,
+    .WsFallback => match db.docs.get(uri) { .Some(e) => checked_opt_entry(db, e, uri), .None => .None }
+  }
+
+fn index_opt(db: LspDb, uri: String) -> Option[idx.Index] / {IO, Mut} =
+  match sync_workspace_for_uri(db, uri) {
+    .WsReady(nk) => match run_ws_index(db, nk) { .Ok(ix) => .Some(ix), .Err(_) => .None },
+    _ => match db.docs.get(uri) { .Some(e) => index_opt_entry(db, e, uri), .None => .None }
+  }
+
+fn lookup_symbol_def_in_ws(db: LspDb, sym_key: String) -> Option[(String, idx.DefInfo)] / Mut {
+  let (pkg, ver, mod_path, local, meth_opt) = match fs.split_symbol_target(sym_key) {
+    .Some(t) => t, .None => return .None
+  }
+  let (dep_k, dep_uri) = match db.ws_mod_map.get(mod_triple_key(pkg, ver, mod_path)) {
+    .Some(p) => p, .None => return .None
+  }
+  let dep_ix = match run_ws_index(db, dep_k) { .Ok(ix) => ix, .Err(_) => return .None }
+  let def_opt = match meth_opt {
+    .None => idx.find_top_def(dep_ix, local),
+    .Some(meth) => idx.find_member_def(dep_ix, local, meth)
+  }
+  match def_opt { .Some(d) => .Some((dep_uri, d)), .None => .None }
+}
+
+fn walk_submodules(ps: st.PubSig, rest: List[String], pos: Int) -> Option[st.PubSig] / {} {
+  if pos >= rest.len { return .Some(ps) }
+  let seg = rest[pos]
+  let mut i = 0
+  while i < ps.ps_submodules.len {
+    if ps.ps_submodules[i].0 == seg { return walk_submodules(ps.ps_submodules[i].1, rest, pos + 1) }
+    i = i + 1
+  }
+  .None
+}
+
+fn subs_of(ps: st.PubSig) -> List[(String, String)] / {} =
+  ps.ps_submodules.map(p => (p.0, p.1.ps_mod_path.join(".")))
+
+fn resolve_ws_qual_prefix(
+  db: LspDb, aliases: List[ScopedAlias], cur_pkg_root: String, offset: Int, prefix: List[String]
+) -> Option[(String, String, Bool, List[(String, String)])] / Mut {
+  if prefix.len == 0 { return .None }
+  let sa = match find_scoped_alias(aliases, offset, prefix[0]) { .Some(a) => a, .None => return .None }
+  let pub_opt: Option[st.PubSig] = match run_ws_pub_sig(db, sa.sa_dep_k) { .Ok(ps) => .Some(ps), .Err(_) => .None }
+  if prefix.len == 1 {
+    let dep_uri = match db.ws_mod_map.get(mod_triple_key(sa.sa_dep_id.md_pkg.pk_name, sa.sa_dep_id.md_pkg.pk_version, sa.sa_dep_id.md_path)) {
+      .Some((_, u)) => u, .None => ""
+    }
+    let include_internal = sa.sa_dep_id.md_pkg.pk_root == cur_pkg_root
+    let subs: List[(String, String)] = match pub_opt { .Some(ps) => subs_of(ps), .None => [] }
+    return .Some((sa.sa_dep_k, dep_uri, include_internal, subs))
+  }
+  let sub_ps = match pub_opt {
+    .Some(ps) => match walk_submodules(ps, prefix, 1) { .Some(s) => s, .None => return .None },
+    .None => return .None
+  }
+  match db.ws_mod_map.get(mod_triple_key(sub_ps.ps_pkg_name, sub_ps.ps_pkg_version, sub_ps.ps_mod_path)) {
+    .Some((sub_k, sub_uri)) => .Some((sub_k, sub_uri, false, subs_of(sub_ps))),
+    .None => .None
+  }
+}
+
+fn span_from_key(k: (String, Int, Int, Int, Int, Int)) -> diag.Span / {} = diag.Span(k.0, k.1, k.2, k.3, k.4)
+
+fn cross_file_target_at(
+  db: LspDb, uri: String, ws_ready: Bool, chk_opt: Option[checker.Checked], idx_opt: Option[idx.Index], offset: Int
+) -> Option[(diag.Span, String, idx.DefInfo)] / {IO, Mut} {
+  if !ws_ready { return .None }
+  let from_checked: Option[(diag.Span, String, idx.DefInfo)] = match chk_opt {
+    .None => .None,
+    .Some(chk) => {
+      let notes = chk.chk_annotations
+      let mut best: Option[(diag.Span, String)] = .None
+      let ref_entries = notes.refs.entries()
+      let mut ri = 0
+      while ri < ref_entries.len {
+        let p = ref_entries[ri]
+        let sp = span_from_key(p.0)
+        let key = match p.1 {
+          .RefFn(k) => k, .RefConst(k) => k, .RefConstruct(k) => k, .RefBuild(k) => k,
+          .RefVariant(k, tag) => "${k}.${tag}"
+        }
+        if sp.start <= offset && offset < sp.stop {
+          match best {
+            .None => { best = .Some((sp, key)) },
+            .Some((prev_sp, _)) if sp.stop - sp.start < prev_sp.stop - prev_sp.start => { best = .Some((sp, key)) },
+            _ => unit
+          }
+        }
+        ri = ri + 1
+      }
+      let meth_entries = notes.methods.entries()
+      let mut mi = 0
+      while mi < meth_entries.len {
+        let p = meth_entries[mi]
+        let sp = span_from_key(p.0)
+        let key = p.1
+        if sp.start <= offset && offset < sp.stop {
+          match best {
+            .None => { best = .Some((sp, key)) },
+            .Some((prev_sp, _)) if sp.stop - sp.start < prev_sp.stop - prev_sp.start => { best = .Some((sp, key)) },
+            _ => unit
+          }
+        }
+        mi = mi + 1
+      }
+      match best {
+        .None => .None,
+        .Some((sp, key)) => match lookup_symbol_def_in_ws(db, key) {
+          .Some((def_uri, def)) => .Some((sp, def_uri, def)),
+          .None => .None
+        }
+      }
+    }
+  }
+  let from_qual_type: Option[(diag.Span, String, idx.DefInfo)] = match (idx_opt, uri_to_path(uri)) {
+    (.Some(ix), .Some(fpath)) => match idx.lookup_qual_type_at(ix, offset) {
+      .None => .None,
+      .Some((prefix, name, sp)) => {
+        let nk = norm_path_key_db(db, fpath)
+        match (db.ws_last_meta.get(nk), db.ws_last_aliases.get(nk)) {
+          (.Some(cur_meta), .Some(aliases)) => match resolve_ws_qual_prefix(db, aliases, cur_meta.wm_id.md_pkg.pk_root, offset, prefix) {
+            .None => .None,
+            .Some((dep_k, dep_uri, include_internal, _)) => match run_ws_index(db, dep_k) {
+              .Err(_) => .None,
+              .Ok(dep_ix) => match idx.find_top_def(dep_ix, name) {
+                .None => .None,
+                .Some(def) => {
+                  if !include_internal && !fs.starts_with(def.def_detail, "pub ") {
+                    .None
+                  } else {
+                    let target_uri = if dep_uri != "" { dep_uri }
+                      else if def.def_span.source != "" { def.def_span.source }
+                      else { uri }
+                    .Some((sp, target_uri, def))
+                  }
+                }
+              }
+            }
+          },
+          _ => .None
+        }
+      }
+    },
+    _ => .None
+  }
+  match (from_checked, from_qual_type) {
+    (.Some((sp1, u1, d1)), .Some((sp2, u2, d2))) =>
+      if sp2.stop - sp2.start <= sp1.stop - sp1.start { .Some((sp2, u2, d2)) } else { .Some((sp1, u1, d1)) },
+    (.Some(hit), .None) => .Some(hit),
+    (.None, .Some(hit)) => .Some(hit),
+    (.None, .None) => .None
+  }
+}
+
+fn innermost_hover_with(hovers: List[(diag.Span, String)], pred: scoped fn(diag.Span) -> Bool / {}) -> Option[(diag.Span, String)] / {} {
+  let mut best: Option[(diag.Span, String)] = .None
+  let mut i = 0
+  while i < hovers.len {
+    let entry = hovers[i]
+    if pred(entry.0) {
+      best = match best {
+        .None => .Some(entry),
+        .Some((prev_sp, _)) => if entry.0.stop - entry.0.start <= prev_sp.stop - prev_sp.start { .Some(entry) } else { best }
+      }
+    }
+    i = i + 1
+  }
+  best
+}
+
+fn innermost_hover(hovers: List[(diag.Span, String)], off: Int) -> Option[(diag.Span, String)] / {} =
+  match innermost_hover_with(hovers, sp => sp.start <= off && off < sp.stop) {
+    .Some(hit) => .Some(hit),
+    .None => innermost_hover_with(hovers, sp => sp.start <= off && off <= sp.stop)
+  }
+
+fn hover_for_span(hovers: List[(diag.Span, String)], target: diag.Span) -> Option[String] / {} {
+  let mut i = 0
+  while i < hovers.len {
+    let (sp, t) = hovers[i]
+    if sp.start == target.start && sp.stop == target.stop { return .Some(t) }
+    i = i + 1
+  }
+  match innermost_hover(hovers, target.start) { .Some((_, t)) => .Some(t), .None => .None }
+}
+
+fn recv_type_lookup(chk_opt: Option[checker.Checked], sp: diag.Span) -> Option[String] / {} =
+  match chk_opt { .Some(c) => hover_for_span(c.chk_hovers, sp), .None => .None }
+
+fn format_hover_markdown(ty_opt: Option[String], def_opt: Option[idx.DefInfo]) -> Option[String] / {} =
+  match (ty_opt, def_opt) {
+    (.Some(ty_str), .Some(d)) =>
+      if d.def_detail == ty_str { .Some("```keel\n${ty_str}\n```") }
+      else { .Some("```keel\n${d.def_detail}\n```\n\nType: `${ty_str}`") },
+    (.Some(ty_str), .None) => .Some("```keel\n${ty_str}\n```"),
+    (.None, .Some(d)) => .Some("```keel\n${d.def_detail}\n```"),
+    (.None, .None) => .None
+  }
+
+fn is_type_arg_lookup(chk: Option[checker.Checked], sp: diag.Span) -> Bool / {} =
+  match chk {
+    .None => false,
+    .Some(c) => {
+      let mut i = 0
+      while i < c.chk_type_arg_spans.len {
+        if c.chk_type_arg_spans[i] == sp { return true }
+        i = i + 1
+      }
+      false
+    }
+  }
+
+fn pick_symbol_hit(
+  uri: String,
+  local_hit: Option[(diag.Span, idx.DefInfo, Bool)],
+  cross_hit: Option[(diag.Span, String, idx.DefInfo)]
+) -> Option[(diag.Span, String, idx.DefInfo)] / {} {
+  fn local_triple(loc: (diag.Span, idx.DefInfo, Bool)) -> (diag.Span, String, idx.DefInfo) / {} {
+    let (sp, def, _) = loc
+    let def_uri = if def.def_span.source == "" { uri } else { def.def_span.source }
+    (sp, def_uri, def)
+  }
+  match (local_hit, cross_hit) {
+    (.None, .Some(hit)) => .Some(hit),
+    (.Some(loc), .None) => .Some(local_triple(loc)),
+    (.None, .None) => .None,
+    (.Some((_, _, true)), .Some(cross)) => .Some(cross),
+    (.Some((lsp, def, false)), .Some((csp, cu, cd))) =>
+      if lsp.stop - lsp.start < csp.stop - csp.start { .Some(local_triple((lsp, def, false))) } else { .Some((csp, cu, cd)) }
+  }
+}
+
+fn synced_doc_views(db: LspDb, uri: String) -> (Bool, Option[checker.Checked], Option[idx.Index]) / {IO, Mut} =
+  match sync_workspace_for_uri(db, uri) {
+    .WsReady(nk) => (
+      true,
+      match run_ws_check_mod(db, nk) { .Ok(cm) => .Some(cm.cm_checked), .Err(_) => .None },
+      match run_ws_index(db, nk) { .Ok(ix) => .Some(ix), .Err(_) => .None }
+    ),
+    .WsDiag(_) => (
+      false,
+      .None,
+      match db.docs.get(uri) { .Some(e) => index_opt_entry(db, e, uri), .None => .None }
+    ),
+    .WsFallback => (
+      false,
+      match db.docs.get(uri) { .Some(e) => checked_opt_entry(db, e, uri), .None => .None },
+      match db.docs.get(uri) { .Some(e) => index_opt_entry(db, e, uri), .None => .None }
+    )
+  }
+
+pub fn hover(db: LspDb, uri: String, offset: Int) -> Option[HoverInfo] / {IO, Mut} {
+  match source_text(db, uri) { .None => return .None, .Some(_) => unit }
+  let (ws_ready, chk, ix_opt) = synced_doc_views(db, uri)
+  let hover_hit: Option[(diag.Span, String)] = match chk { .Some(c) => innermost_hover(c.chk_hovers, offset), .None => .None }
+  let local_hit: Option[(diag.Span, idx.DefInfo, Bool)] = match ix_opt {
+    .Some(ix) => idx.lookup_symbol_at_detailed(ix, sp => is_type_arg_lookup(chk, sp), sp => recv_type_lookup(chk, sp), offset),
+    .None => .None
+  }
+  let cross_hit = cross_file_target_at(db, uri, ws_ready, chk, ix_opt, offset)
+  let sym_hit: Option[(diag.Span, idx.DefInfo)] = match pick_symbol_hit(uri, local_hit, cross_hit) {
+    .Some((sp, _, def)) => .Some((sp, def)),
+    .None => .None
+  }
+  let ty_opt: Option[String] = match hover_hit { .Some((_, s)) => .Some(s), .None => .None }
+  let def_opt: Option[idx.DefInfo] = match sym_hit { .Some((_, d)) => .Some(d), .None => .None }
+  let md = match format_hover_markdown(ty_opt, def_opt) { .Some(m) => m, .None => return .None }
+  let hover_span = match (hover_hit, sym_hit) {
+    (.Some((hsp, _)), .Some((ssp, _))) =>
+      if ssp.stop - ssp.start <= hsp.stop - hsp.start { ssp } else { hsp },
+    (.Some((hsp, _)), .None) => hsp,
+    (.None, .Some((ssp, _))) => ssp,
+    (.None, .None) => diag.no_span()
+  }
+  .Some(HoverInfo(md, hover_span))
+}
+
+// Inferred-type inlay hints whose anchor lies in the byte range [lo, hi]. Uses the
+// same cached parse/check queries as hover; any parse/check failure yields no hints.
+pub fn inlay_hints(db: LspDb, uri: String, lo: Int, hi: Int) -> List[sigs.Hint] / {IO, Mut} {
+  let src = match source_text(db, uri) { .Some(s) => s, .None => return [] }
+  match sync_workspace_for_uri(db, uri) {
+    .WsReady(nk) => match (run_ws_parse(db, nk), run_ws_check_mod(db, nk)) {
+      (.Ok(f), .Ok(cm)) => sigs.hints_in_range(uri, src, f, cm.cm_checked, lo, hi),
+      _ => []
+    },
+    .WsDiag(_) => [],
+    .WsFallback => match db.docs.get(uri) {
+      .None => [],
+      .Some(entry) => {
+        ensure_synced(db, entry)
+        match (run_parse_entry(entry, uri), run_check_entry(entry, uri)) {
+          (.Ok(f), .Ok(c)) => sigs.hints_in_range(uri, src, f, c, lo, hi),
+          _ => []
+        }
+      }
+    }
+  }
+}
+
+pub fn definition(db: LspDb, uri: String, offset: Int) -> Option[DefinitionInfo] / {IO, Mut} {
+  match source_text(db, uri) { .None => return .None, .Some(_) => unit }
+  let (ws_ready, chk, ix_opt) = synced_doc_views(db, uri)
+  let local_hit: Option[(diag.Span, idx.DefInfo, Bool)] = match ix_opt {
+    .Some(ix) => idx.lookup_symbol_at_detailed(ix, sp => is_type_arg_lookup(chk, sp), sp => recv_type_lookup(chk, sp), offset),
+    .None => .None
+  }
+  let cross_hit = cross_file_target_at(db, uri, ws_ready, chk, ix_opt, offset)
+  match pick_symbol_hit(uri, local_hit, cross_hit) {
+    .Some((_, def_uri, def)) => {
+      let norm_uri = if def_uri == "" || fs.starts_with(def_uri, "file://") { def_uri } else { ws_uri_for_path(db, def_uri) }
+      .Some(DefinitionInfo(norm_uri, def.def_span))
+    },
+    .None => .None
+  }
+}
+
+fn is_ident_byte(c: Int) -> Bool / {} =
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+
+fn is_receiver_end_byte(c: Int) -> Bool / {} =
+  is_ident_byte(c) || c == 41 || c == 93 || c == 125 || c == 34 || c == 39 || c == 63
+
+record DotContext(
+  id_start: Int,
+  id_end: Int,
+  recv_off: Int,
+  recv_name: Option[String],
+  recv_chain: List[String]
+)
+
+const completion_placeholder: String = "__keel_complete__"
+
+fn dot_receiver_info(src: String, off: Int) -> Option[DotContext] / Mut {
+  let raw = src.bytes()
+  let len = raw.len
+  let pos = if off < 0 { 0 } else if off > len { len } else { off }
+  fn back_ident(start: Int) -> Int / {} {
+    let mut i = start
+    while i > 0 && is_ident_byte(raw[i - 1]) { i = i - 1 }
+    i
+  }
+  fn fwd_ident(start: Int) -> Int / {} {
+    let mut i = start
+    while i < len && is_ident_byte(raw[i]) { i = i + 1 }
+    i
+  }
+  fn back_ws(start: Int) -> Int / {} {
+    let mut i = start
+    while i > 0 && (raw[i - 1] == 32 || raw[i - 1] == 9) { i = i - 1 }
+    i
+  }
+  fn back_chain(end_pos: Int) -> List[String] / Mut {
+    let rev = MutList[String].new()
+    let mut cur = end_pos
+    loop {
+      let st = back_ident(cur)
+      if st == cur { break }
+      rev.push(fs.sub_str(src, st, cur))
+      let before = back_ws(st)
+      if before > 0 && raw[before - 1] == 46 && !(before > 1 && raw[before - 2] == 46) {
+        cur = back_ws(before - 1)
+      } else { break }
+    }
+    List[String].build { out =>
+      let mut i = rev.len
+      while i > 0 { i = i - 1; out.push(rev[i]) }
+    }
+  }
+  let id_start = back_ident(pos)
+  let id_end = fwd_ident(pos)
+  if id_start > 0 && raw[id_start - 1] == 46 {
+    let dot_pos = id_start - 1
+    if dot_pos > 0 && raw[dot_pos - 1] == 46 { return .None }
+    let recv_end = back_ws(dot_pos)
+    if recv_end == 0 || !is_receiver_end_byte(raw[recv_end - 1]) { return .None }
+    let recv_start = back_ident(recv_end)
+    let recv_name: Option[String] = if recv_start < recv_end { .Some(fs.sub_str(src, recv_start, recv_end)) } else { .None }
+    let recv_chain: List[String] = if recv_start < recv_end { back_chain(recv_end) } else { [] }
+    .Some(DotContext(id_start, id_end, recv_end - 1, recv_name, recv_chain))
+  } else { .None }
+}
+
+fn extract_placeholder_receiver_type(msg: String) -> Option[String] / {} {
+  let prefixes = [
+    "unknown field '${completion_placeholder}' on ",
+    "unknown method '${completion_placeholder}' on ",
+    "unknown mutable builder field '${completion_placeholder}' on "
+  ]
+  let mut i = 0
+  while i < prefixes.len {
+    match fs.strip_prefix(prefixes[i], msg) {
+      .Some(rest) => {
+        let t = fmt.trim_ascii(rest)
+        if t != "" { return .Some(t) }
+      },
+      .None => unit
+    }
+    i = i + 1
+  }
+  let iface_prefix = "interface "
+  let iface_suffix = " has no method '${completion_placeholder}'"
+  if fs.starts_with(msg, iface_prefix) && fs.ends_with(msg, iface_suffix) {
+    let plen = iface_prefix.byte_len()
+    let slen = iface_suffix.byte_len()
+    let name_len = msg.byte_len() - plen - slen
+    if name_len > 0 { return .Some(fs.sub_str(msg, plen, plen + name_len)) }
+  }
+  .None
+}
+
+fn synthesize_placeholder_completion(uri: String, src: String, d: DotContext) -> (Option[idx.Index], Option[String]) / Mut {
+  let recovered = "${fs.sub_str(src, 0, d.id_start)}${completion_placeholder}${fs.sub_str(src, d.id_end, src.byte_len())}"
+  match parser.parse_file(uri, recovered) {
+    .Err(_) => (.None, .None),
+    .Ok(file) => {
+      let ix = idx.build(file)
+      let owner_from_check: Option[String] = match desugar.desugar_file(file) {
+        .Err(dg) => extract_placeholder_receiver_type(dg.message),
+        .Ok(desugared) => match checker.check_desugared(desugared) {
+          .Ok(chk) => match innermost_hover(chk.chk_hovers, d.recv_off) { .Some((_, s)) => .Some(s), .None => .None },
+          .Err(dg) => extract_placeholder_receiver_type(dg.message)
+        }
+      }
+      (.Some(ix), owner_from_check)
+    }
+  }
+}
+
+fn ws_alias_completions(db: LspDb, uri: String, src: String, d: DotContext) -> Option[List[fmt.CompletionItem]] / {IO, Mut} {
+  if d.recv_chain.len == 0 { return .None }
+  let fpath = match (db.workspace_root, uri_to_path(uri)) {
+    (.Some(_), .Some(f)) => f,
+    _ => return .None
+  }
+  let synced = sync_workspace_for_uri(db, uri)
+  let nk = norm_path_key_db(db, fpath)
+  match synced {
+    .WsReady(_) => unit,
+    _ => {
+      ignore(db.ws_last_aliases.remove(nk))
+      let project_root = match fs.owning_pkg_root(fpath) {
+        .Some(p) => p,
+        .None => return .None
+      }
+      let recovered = "${fs.sub_str(src, 0, d.id_start)}${completion_placeholder}${fs.sub_str(src, d.id_end, src.byte_len())}"
+      let overlays = Map[String, String].build { out =>
+        db.open_overlays.entries().for_each(p => ignore(out.insert(p.0, p.1.1)))
+        ignore(out.insert(nk, recovered))
+      }
+      let resolved_opt: Option[rg.ResolvedGraph] = match workspace_resolved_graph(db, project_root) { .Ok(r) => r, .Err(_) => .None }
+      match graph.load_closure_for_file_with_overlays(project_root, fpath, .None, resolved_opt, overlays) {
+        .Err(_) => unit,
+        .Ok(g) => {
+          let id_to_nk = MutMap[String, String].new()
+          let mut i = 0
+          while i < g.mg_order.len {
+            let mu = g.mg_order[i]
+            let mnk = norm_path_key_db(db, mu.mu_file)
+            let u = ws_uri_for_path(db, mu.mu_file)
+            ignore(id_to_nk.insert(mod_id_str(mu.mu_id), mnk))
+            ignore(db.ws_mod_map.insert(mod_triple_key(mu.mu_id.md_pkg.pk_name, mu.mu_id.md_pkg.pk_version, mu.mu_id.md_path), (mnk, u)))
+            i = i + 1
+          }
+          i = 0
+          while i < g.mg_order.len {
+            let mu = g.mg_order[i]
+            let mnk = norm_path_key_db(db, mu.mu_file)
+            let u = ws_uri_for_path(db, mu.mu_file)
+            let dep_keys = List[(graph.ModId, String)].build { out =>
+              mu.mu_deps.for_each(dep_id => match id_to_nk.get(mod_id_str(dep_id)) { .Some(dk) => out.push((dep_id, dk)), .None => unit })
+            }
+            if mnk != nk {
+              let meta = WsModMeta(mu.mu_id, mu.mu_file, u, mu.mu_deps, dep_keys)
+              ignore(db.ws_last_meta.insert(mnk, meta))
+              qdb.set_input(db.ws_qdb, src_key(mnk), mu.mu_source)
+              qdb.set_input(db.ws_qdb, meta_key(mnk), serialize_ws_meta(meta))
+            } else {
+              let meta = WsModMeta(mu.mu_id, mu.mu_file, uri, mu.mu_deps, dep_keys)
+              ignore(db.ws_last_meta.insert(nk, meta))
+              match resolve_dep_keys(mu, dep_keys) {
+                .Ok(deps) => ignore(db.ws_last_aliases.insert(nk, build_scoped_aliases(mu.mu_ast, deps))),
+                .Err(_) => unit
+              }
+            }
+            i = i + 1
+          }
+        }
+      }
+    }
+  }
+  match (db.ws_last_meta.get(nk), db.ws_last_aliases.get(nk)) {
+    (.Some(cur_meta), .Some(aliases)) =>
+      match resolve_ws_qual_prefix(db, aliases, cur_meta.wm_id.md_pkg.pk_root, d.recv_off, d.recv_chain) {
+        .None => .None,
+        .Some((dep_k, _, include_internal, submodules)) => match run_ws_index(db, dep_k) {
+          .Ok(dep_ix) => .Some(idx.export_completions(submodules, include_internal, dep_ix)),
+          .Err(_) => .None
+        }
+      },
+    _ => .None
+  }
+}
+
+pub fn completions(db: LspDb, uri: String, offset: Int) -> List[fmt.CompletionItem] / {IO, Mut} {
+  let entry = match db.docs.get(uri) { .Some(e) => e, .None => return idx.fallback_completions() }
+  let src = match qdb.get_input_opt(entry.q, src_key(uri)) { .Some(s) => s, .None => return idx.fallback_completions() }
+  let cur_ix = index_opt(db, uri)
+  match dot_receiver_info(src, offset) {
+    .None => match cur_ix {
+      .Some(ix) => idx.completions_at(ix, .None, offset),
+      .None => match last_good_index_of(entry) {
+        .Some(ix) => idx.completions_at(ix, .None, offset),
+        .None => idx.fallback_completions()
+      }
+    },
+    .Some(d) => {
+      match ws_alias_completions(db, uri, src, d) {
+        .Some(items) if items.len > 0 => return items,
+        _ => unit
+      }
+      let cur_chk = checked_opt(db, uri)
+      let hover_owner: Option[String] = match cur_chk {
+        .Some(c) => match innermost_hover(c.chk_hovers, d.recv_off) { .Some((_, s)) => .Some(s), .None => .None },
+        .None => .None
+      }
+      let (rec_ix, rec_owner): (Option[idx.Index], Option[String]) = match (cur_ix, hover_owner) {
+        (.Some(_), .Some(_)) => (.None, .None),
+        _ => synthesize_placeholder_completion(uri, src, d)
+      }
+      let ix_opt: Option[idx.Index] = match cur_ix {
+        .Some(hit) => .Some(hit),
+        .None => match rec_ix { .Some(hit) => .Some(hit), .None => last_good_index_of(entry) }
+      }
+      let member_owner: Option[String] = match hover_owner {
+        .Some(hit) => .Some(hit),
+        .None => match rec_owner {
+          .Some(hit) => .Some(hit),
+          .None => {
+            let from_ix: Option[String] = match ix_opt {
+              .Some(ix) => idx.receiver_type_hint(ix, d.recv_off, d.recv_name),
+              .None => .None
+            }
+            match from_ix {
+              .Some(hit) => .Some(hit),
+              .None => match d.recv_name {
+                .Some("io") => .Some("io"),
+                .Some("net") => .Some("net"),
+                _ => {
+                  let from_last_ix: Option[String] = match last_good_index_of(entry) {
+                    .Some(ix) => idx.receiver_type_hint(ix, d.recv_off, d.recv_name),
+                    .None => .None
+                  }
+                  match from_last_ix {
+                    .Some(hit) => .Some(hit),
+                    .None => {
+                      let from_last_chk: Option[String] = match entry.last_good_checked {
+                        .Some(c) => match innermost_hover(c.chk_hovers, d.recv_off) { .Some((_, s)) => .Some(s), .None => .None },
+                        .None => .None
+                      }
+                      match from_last_chk { .Some(hit) => .Some(hit), .None => d.recv_name }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      match (ix_opt, member_owner) {
+        (.Some(ix), .Some(owner)) => {
+          let ms = idx.members_for_owner(ix, owner)
+          if ms.len > 0 { return ms }
+          match last_good_index_of(entry) {
+            .Some(prev_ix) => {
+              let pms = idx.members_for_owner(prev_ix, owner)
+              if pms.len > 0 { return pms }
+            },
+            .None => unit
+          }
+          idx.completions_at(ix, .Some(owner), offset)
+        },
+        (.Some(ix), .None) => idx.completions_at(ix, .None, offset),
+        (.None, .Some(owner)) => {
+          let ms = fmt.builtin_members_for_owner(owner)
+          if ms.len > 0 { ms } else { idx.fallback_completions() }
+        },
+        (.None, .None) => idx.fallback_completions()
+      }
+    }
+  }
+}
