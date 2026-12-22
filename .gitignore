@@ -3,3 +3,4 @@ target/
 *.exe
 *.obj
 *.pdb
+__pycache__/

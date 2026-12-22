@@ -1,40 +1,135 @@
 name: Release
+
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v1.0.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  KEEL_VERSION: "1.2.0"
+
 jobs:
-  release:
+  build:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          - os: macos-latest
+            exe: keel-lsp
+          - runner: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: windows-latest
+            exe: keel-lsp
+          - runner: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
-    runs-on: ${{ matrix.os }}
+            exe: keel-lsp.exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Build release
-        run: keel build --release
-      - name: Package
+
+      - name: Install clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang ca-certificates curl
+
+      - name: Install Keel ${{ env.KEEL_VERSION }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          URL="https://github.com/keellang/keel/releases/download/v${KEEL_VERSION}/keel-${KEEL_VERSION}-${TARGET}.${ARCHIVE}"
+          mkdir -p "$HOME/.keel-toolchain"
+          curl -fsSL "$URL" -o "keel-dist.${ARCHIVE}"
+          if [ "$ARCHIVE" = "zip" ]; then
+            python3 -c 'import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "keel-dist.${ARCHIVE}" "$HOME/.keel-toolchain"
+          else
+            tar -xzf "keel-dist.${ARCHIVE}" -C "$HOME/.keel-toolchain"
+          fi
+          rm -f "keel-dist.${ARCHIVE}"
+          echo "$HOME/.keel-toolchain/keel-${KEEL_VERSION}-${TARGET}/bin" >> "$GITHUB_PATH"
+
+      - name: Build and test
         shell: bash
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          mkdir -p dist
-          if [ "${{ matrix.archive }}" = "zip" ]; then
-            7z a "dist/keel-lsp-${version}-${{ matrix.target }}.zip" target/release/keel_lsp.exe
+          set -euo pipefail
+          keel --version
+          keel test
+          keel build --release -o "target/release/${{ matrix.exe }}"
+          "./target/release/${{ matrix.exe }}" --version
+          python3 scripts/test_lsp.py --lsp "target/release/${{ matrix.exe }}"
+
+      - name: Package release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+          EXE: ${{ matrix.exe }}
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${RAW_TAG#v}"
+          STAGE="dist/keel-lsp-${VERSION}-${TARGET}"
+          mkdir -p "$STAGE/bin" dist/out
+          cp "target/release/${EXE}" "$STAGE/bin/${EXE}"
+          if [ "$RUNNER_OS" != "Windows" ]; then chmod +x "$STAGE/bin/${EXE}"; fi
+          cp LICENSE README.md CHANGELOG.md "$STAGE/"
+          if [ "$ARCHIVE" = "zip" ]; then
+            python3 - "$STAGE" "dist/out/keel-lsp-${VERSION}-${TARGET}.zip" <<'PY'
+          import pathlib, sys, zipfile
+          stage, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              for p in sorted(stage.rglob("*")):
+                  if p.is_file(): zf.write(p, p.relative_to(stage.parent).as_posix())
+          PY
           else
-            tar -czf "dist/keel-lsp-${version}-${{ matrix.target }}.tar.gz" -C target/release keel_lsp
+            tar -czf "dist/out/keel-lsp-${VERSION}-${TARGET}.tar.gz" -C dist "keel-lsp-${VERSION}-${TARGET}"
           fi
+
       - uses: actions/upload-artifact@v4
         with:
-          name: keel-lsp-${{ matrix.target }}
-          path: dist/*
-      - name: Generate checksums
-        if: matrix.os == 'ubuntu-latest'
-        run: sha256sum dist/* > dist/SHA256SUMS.txt
+          name: release-${{ matrix.target }}
+          path: dist/out/*
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+      - name: Generate unified SHA256SUMS.txt
+        working-directory: dist-all
+        run: |
+          set -euo pipefail
+          sha256sum keel-lsp-*.tar.gz keel-lsp-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-all/* --clobber
+          else
+            gh release create "$TAG" dist-all/* --title "keel-lsp ${TAG}" --generate-notes
+          fi
