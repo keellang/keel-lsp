@@ -34,3 +34,7 @@ Packages are also planned for Homebrew, Scoop, and AUR.
 ## VS Code
 
 Use the `keellang/keel-vscode` extension. Configure its language server executable to `keel-lsp` when it is not discovered from PATH.
+
+## License
+
+MIT + NO CLAUDE License (MITNC-1.0, `LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE).
