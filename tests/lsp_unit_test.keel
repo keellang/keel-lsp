@@ -1,0 +1,18 @@
+import package keel_lsp module lsp_pos as pos
+import package keel_lsp module lsp_json as json
+
+pub fn test_utf16_positions() -> Result[Unit, String] / {} {
+  let idx = pos.build_line_index("a・b\n")
+  let p = pos.offset_to_pos(idx, "a・b".byte_len())
+  if p.line != 0 || p.character != 4 { return .Err("UTF-16 position mismatch") }
+  .Ok(unit)
+}
+
+pub fn test_json_roundtrip() -> Result[Unit, String] / {} {
+  let value = json.object([("method", .Str("textDocument/formatting")), ("id", .Int(7))])
+  let encoded = json.stringify(value)
+  match json.parse(encoded) {
+    .Ok(parsed) if json.obj_str(parsed, "method") == .Some("textDocument/formatting") => .Ok(unit),
+    _ => .Err("JSON roundtrip mismatch")
+  }
+}

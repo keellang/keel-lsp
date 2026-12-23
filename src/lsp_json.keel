@@ -1,0 +1,505 @@
+package keel_lsp version "1.0.0"
+module lsp_json
+// Decoder from packages/keel_web/src/json.keel, kept local to avoid a compiler dependency on keel_web.
+
+pub enum Json {
+  Null,
+  Bool(v: Bool),
+  Int(v: Int),
+  Float(v: Float),
+  Str(v: String),
+  Arr(items: List[Json]),
+  Obj(fields: Map[String, Json])
+}
+
+pub fn obj_get(j: Json, key: String) -> Option[Json] / {} {
+  match j {
+    .Obj(fields) => fields.get(key),
+    _ => .None
+  }
+}
+
+pub fn obj_str(j: Json, key: String) -> Option[String] / {} {
+  match obj_get(j, key) {
+    .Some(.Str(s)) => .Some(s),
+    _ => .None
+  }
+}
+
+pub fn obj_int(j: Json, key: String) -> Option[Int] / {} {
+  match obj_get(j, key) {
+    .Some(.Int(n)) => .Some(n),
+    _ => .None
+  }
+}
+
+pub fn obj_arr(j: Json, key: String) -> Option[List[Json]] / {} {
+  match obj_get(j, key) {
+    .Some(.Arr(xs)) => .Some(xs),
+    _ => .None
+  }
+}
+
+pub fn obj_obj(j: Json, key: String) -> Option[Json] / {} {
+  match obj_get(j, key) {
+    .Some(.Obj(fs)) => .Some(.Obj(fs)),
+    _ => .None
+  }
+}
+
+fn skip_ws(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len {
+    let c = raw.byte_at(i)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+fn hex_nibble(c: Int) -> Int / {} {
+  if c >= 48 && c <= 57 { return c - 48 }
+  if c >= 65 && c <= 70 { return c - 55 }
+  if c >= 97 && c <= 102 { return c - 87 }
+  -1
+}
+
+fn parse_u4(raw: Bytes, pos: Int) -> Option[Int] / {} {
+  if pos + 4 > raw.len { return .None }
+  let a = hex_nibble(raw.byte_at(pos))
+  let b = hex_nibble(raw.byte_at(pos + 1))
+  let c = hex_nibble(raw.byte_at(pos + 2))
+  let d = hex_nibble(raw.byte_at(pos + 3))
+  if a < 0 || b < 0 || c < 0 || d < 0 { return .None }
+  .Some((a << 12) | (b << 8) | (c << 4) | d)
+}
+
+fn push_utf8_scalar(b: scoped mut Bytes, cp: Int) -> Unit / {} {
+  if cp < 128 {
+    b.push_byte(cp)
+  } else if cp < 2048 {
+    b.push_byte(192 | (cp >> 6))
+    b.push_byte(128 | (cp & 63))
+  } else if cp < 65536 {
+    b.push_byte(224 | (cp >> 12))
+    b.push_byte(128 | ((cp >> 6) & 63))
+    b.push_byte(128 | (cp & 63))
+  } else {
+    b.push_byte(240 | (cp >> 18))
+    b.push_byte(128 | ((cp >> 12) & 63))
+    b.push_byte(128 | ((cp >> 6) & 63))
+    b.push_byte(128 | (cp & 63))
+  }
+}
+
+fn parse_string(raw: Bytes, start: Int) -> Result[(String, Int), String] / {} {
+  if start >= raw.len || raw.byte_at(start) != 34 {
+    return .Err("expected string")
+  }
+  let mut i = start + 1
+  let mut err_opt: Option[String] = .None
+  let mut closed = false
+  let out = Bytes.build { b =>
+    while i < raw.len {
+      let c = raw.byte_at(i)
+      if c == 34 {
+        i = i + 1
+        closed = true
+        break
+      }
+      if c < 32 {
+        err_opt = .Some("unescaped control character in JSON string")
+        break
+      }
+      if c == 92 {
+        i = i + 1
+        if i >= raw.len {
+          err_opt = .Some("unterminated escape in JSON string")
+          break
+        }
+        let esc = raw.byte_at(i)
+        if esc == 34 { b.push_byte(34); i = i + 1 }
+        else if esc == 92 { b.push_byte(92); i = i + 1 }
+        else if esc == 47 { b.push_byte(47); i = i + 1 }
+        else if esc == 98 { b.push_byte(8); i = i + 1 }
+        else if esc == 102 { b.push_byte(12); i = i + 1 }
+        else if esc == 110 { b.push_byte(10); i = i + 1 }
+        else if esc == 114 { b.push_byte(13); i = i + 1 }
+        else if esc == 116 { b.push_byte(9); i = i + 1 }
+        else if esc == 117 {
+          match parse_u4(raw, i + 1) {
+            .None => {
+              err_opt = .Some("invalid \\uXXXX escape")
+              break
+            },
+            .Some(u1) => {
+              i = i + 5
+              if u1 >= 55296 && u1 <= 56319 {
+                if i + 6 <= raw.len && raw.byte_at(i) == 92 && raw.byte_at(i + 1) == 117 {
+                  match parse_u4(raw, i + 2) {
+                    .Some(u2) if u2 >= 56320 && u2 <= 57343 => {
+                      let cp = 65536 + ((u1 - 55296) << 10) + (u2 - 56320)
+                      push_utf8_scalar(b, cp)
+                      i = i + 6
+                    },
+                    _ => {
+                      err_opt = .Some("invalid surrogate pair")
+                      break
+                    }
+                  }
+                } else {
+                  err_opt = .Some("unpaired high surrogate")
+                  break
+                }
+              } else if u1 >= 56320 && u1 <= 57343 {
+                err_opt = .Some("unpaired low surrogate")
+                break
+              } else {
+                push_utf8_scalar(b, u1)
+              }
+            }
+          }
+        } else {
+          err_opt = .Some("invalid escape sequence")
+          break
+        }
+      } else {
+        b.push_byte(c)
+        i = i + 1
+      }
+    }
+  }
+  match err_opt {
+    .Some(e) => return .Err(e),
+    .None => unit
+  }
+  if !closed {
+    return .Err("unterminated JSON string")
+  }
+  let s = out.to_string()?
+  .Ok((s, i))
+}
+
+fn pow10_pos(exp: Int) -> Float / {} {
+  let mut res = 1.0
+  let mut base = 10.0
+  let mut e = exp
+  while e > 0 {
+    if (e & 1) == 1 {
+      res = res * base
+    }
+    base = base * base
+    e = e >> 1
+  }
+  res
+}
+
+fn parse_number(raw: Bytes, start: Int) -> Result[(Json, Int), String] / {} {
+  let mut i = start
+  let mut neg = false
+  if i < raw.len && raw.byte_at(i) == 45 {
+    neg = true
+    i = i + 1
+  }
+  if i >= raw.len {
+    return .Err("invalid number")
+  }
+  let first = raw.byte_at(i)
+  if first < 48 || first > 57 {
+    return .Err("invalid number")
+  }
+  let mut acc = 0
+  let mut int_overflow = false
+  let mut sig = 0
+  let mut sig_digits = 0
+  let mut dec_exp = 0
+  if first == 48 {
+    i = i + 1
+    if i < raw.len && raw.byte_at(i) >= 48 && raw.byte_at(i) <= 57 {
+      return .Err("leading zero in JSON number")
+    }
+  } else {
+    while i < raw.len && raw.byte_at(i) >= 48 && raw.byte_at(i) <= 57 {
+      let d = raw.byte_at(i) - 48
+      if sig_digits < 18 {
+        if sig > 0 || d > 0 {
+          sig = sig * 10 + d
+          sig_digits = sig_digits + 1
+        }
+      } else if dec_exp < 10000000 {
+        dec_exp = dec_exp + 1
+      }
+      if !int_overflow {
+        match acc.checked_mul(10) {
+          .None => { int_overflow = true },
+          .Some(m10) => {
+            let next_opt = if neg { m10.checked_sub(d) } else { m10.checked_add(d) }
+            match next_opt {
+              .Some(v) => { acc = v },
+              .None => { int_overflow = true }
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  let mut is_float = false
+  if i < raw.len && raw.byte_at(i) == 46 {
+    is_float = true
+    i = i + 1
+    if i >= raw.len || raw.byte_at(i) < 48 || raw.byte_at(i) > 57 {
+      return .Err("missing fractional digits")
+    }
+    while i < raw.len && raw.byte_at(i) >= 48 && raw.byte_at(i) <= 57 {
+      let d = raw.byte_at(i) - 48
+      if sig_digits < 18 {
+        if sig > 0 || d > 0 {
+          sig = sig * 10 + d
+          sig_digits = sig_digits + 1
+        }
+        if dec_exp > -10000000 {
+          dec_exp = dec_exp - 1
+        }
+      }
+      i = i + 1
+    }
+  }
+  let mut exp_val = 0
+  let mut exp_neg = false
+  if i < raw.len && (raw.byte_at(i) == 101 || raw.byte_at(i) == 69) {
+    is_float = true
+    i = i + 1
+    if i < raw.len && (raw.byte_at(i) == 43 || raw.byte_at(i) == 45) {
+      exp_neg = raw.byte_at(i) == 45
+      i = i + 1
+    }
+    if i >= raw.len || raw.byte_at(i) < 48 || raw.byte_at(i) > 57 {
+      return .Err("missing exponent digits")
+    }
+    while i < raw.len && raw.byte_at(i) >= 48 && raw.byte_at(i) <= 57 {
+      if exp_val < 10000000 {
+        exp_val = exp_val * 10 + (raw.byte_at(i) - 48)
+      }
+      i = i + 1
+    }
+  }
+  if !is_float {
+    if int_overflow {
+      return .Err("integer overflow in JSON number")
+    }
+    return .Ok((Json.Int(acc), i))
+  }
+  if sig == 0 {
+    return .Ok((Json.Float(if neg { -0.0 } else { 0.0 }), i))
+  }
+  let total_exp = dec_exp + (if exp_neg { -exp_val } else { exp_val })
+  if total_exp > 350 {
+    return .Err("non-finite JSON number")
+  }
+  let mut f = sig.to_float()
+  if total_exp < -350 {
+    f = 0.0
+  } else if total_exp > 0 {
+    if total_exp > 300 {
+      f = f * pow10_pos(300) * pow10_pos(total_exp - 300)
+    } else {
+      f = f * pow10_pos(total_exp)
+    }
+  } else if total_exp < 0 {
+    let abs_e = -total_exp
+    if abs_e > 300 {
+      f = (f / pow10_pos(300)) / pow10_pos(abs_e - 300)
+    } else {
+      f = f / pow10_pos(abs_e)
+    }
+  }
+  if neg { f = -f }
+  if f - f != 0.0 {
+    return .Err("non-finite JSON number")
+  }
+  .Ok((Json.Float(f), i))
+}
+
+fn match_lit(raw: Bytes, pos: Int, lit: String) -> Bool / {} {
+  let lb = lit.bytes()
+  if pos + lb.len > raw.len { return false }
+  let mut i = 0
+  while i < lb.len {
+    if raw.byte_at(pos + i) != lb.byte_at(i) { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn parse_value(raw: Bytes, start: Int, depth: Int) -> Result[(Json, Int), String] / {} {
+  if depth > 64 {
+    return .Err("JSON nesting depth exceeded")
+  }
+  let pos = skip_ws(raw, start)
+  if pos >= raw.len {
+    return .Err("unexpected end of JSON")
+  }
+  let c = raw.byte_at(pos)
+  if c == 110 {
+    if match_lit(raw, pos, "null") { return .Ok((Json.Null, pos + 4)) }
+    return .Err("invalid literal")
+  }
+  if c == 116 {
+    if match_lit(raw, pos, "true") { return .Ok((Json.Bool(true), pos + 4)) }
+    return .Err("invalid literal")
+  }
+  if c == 102 {
+    if match_lit(raw, pos, "false") { return .Ok((Json.Bool(false), pos + 5)) }
+    return .Err("invalid literal")
+  }
+  if c == 34 {
+    let (s, next) = parse_string(raw, pos)?
+    return .Ok((Json.Str(s), next))
+  }
+  if c == 91 {
+    let mut i = skip_ws(raw, pos + 1)
+    if i < raw.len && raw.byte_at(i) == 93 {
+      return .Ok((Json.Arr(List[Json].build { _ => unit }), i + 1))
+    }
+    let mut err_opt: Option[String] = .None
+    let items = List[Json].build { lb =>
+      loop {
+        match parse_value(raw, i, depth + 1) {
+          .Err(e) => {
+            err_opt = .Some(e)
+            break
+          },
+          .Ok((v, next_i)) => {
+            lb.push(v)
+            i = skip_ws(raw, next_i)
+            if i < raw.len && raw.byte_at(i) == 44 {
+              i = i + 1
+            } else if i < raw.len && raw.byte_at(i) == 93 {
+              i = i + 1
+              break
+            } else {
+              err_opt = .Some("expected ',' or ']' in JSON array")
+              break
+            }
+          }
+        }
+      }
+    }
+    match err_opt {
+      .Some(e) => return .Err(e),
+      .None => return .Ok((Json.Arr(items), i))
+    }
+  }
+  if c == 123 {
+    let mut i = skip_ws(raw, pos + 1)
+    if i < raw.len && raw.byte_at(i) == 125 {
+      return .Ok((Json.Obj(Map[String, Json].build { _ => unit }), i + 1))
+    }
+    let mut err_opt: Option[String] = .None
+    let fields = Map[String, Json].build { mb =>
+      loop {
+        i = skip_ws(raw, i)
+        match parse_string(raw, i) {
+          .Err(e) => {
+            err_opt = .Some(e)
+            break
+          },
+          .Ok((k, after_k)) => {
+            let colon_pos = skip_ws(raw, after_k)
+            if colon_pos >= raw.len || raw.byte_at(colon_pos) != 58 {
+              err_opt = .Some("expected ':' after JSON object key")
+              break
+            }
+            match parse_value(raw, colon_pos + 1, depth + 1) {
+              .Err(e) => {
+                err_opt = .Some(e)
+                break
+              },
+              .Ok((v, next_i)) => {
+                let _ = mb.insert(k, v)
+                i = skip_ws(raw, next_i)
+                if i < raw.len && raw.byte_at(i) == 44 {
+                  i = i + 1
+                } else if i < raw.len && raw.byte_at(i) == 125 {
+                  i = i + 1
+                  break
+                } else {
+                  err_opt = .Some("expected ',' or '}' in JSON object")
+                  break
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    match err_opt {
+      .Some(e) => return .Err(e),
+      .None => return .Ok((Json.Obj(fields), i))
+    }
+  }
+  parse_number(raw, pos)
+}
+
+pub fn parse(input: String) -> Result[Json, String] / {} {
+  let raw = input.bytes()
+  let (v, next) = parse_value(raw, 0, 0)?
+  let tail = skip_ws(raw, next)
+  if tail != raw.len {
+    return .Err("trailing characters after JSON value")
+  }
+  .Ok(v)
+}
+
+fn quote(s: String) -> String / {} {
+  let raw = s.bytes()
+  let out = Bytes.build { b =>
+    b.push_byte(34)
+    let mut i = 0
+    while i < raw.len {
+      let c = raw.byte_at(i)
+      if c == 34 { b.push_string("\\\"") }
+      else if c == 92 { b.push_string("\\\\") }
+      else if c == 8 { b.push_string("\\b") }
+      else if c == 12 { b.push_string("\\f") }
+      else if c == 10 { b.push_string("\\n") }
+      else if c == 13 { b.push_string("\\r") }
+      else if c == 9 { b.push_string("\\t") }
+      else if c < 32 { b.push_string("\\u00${hex2(c)}") }
+      else { b.push_byte(c) }
+      i = i + 1
+    }
+    b.push_byte(34)
+  }
+  match out.to_string() { .Ok(v) => v, .Err(_) => "\"\"" }
+}
+
+fn hex2(n: Int) -> String / {} {
+  "${hex_digit((n >> 4) & 15)}${hex_digit(n & 15)}"
+}
+
+fn hex_digit(n: Int) -> String / {} = match n {
+  0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7",
+  8 => "8", 9 => "9", 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f"
+}
+
+pub fn stringify(j: Json) -> String / {} = match j {
+  .Null => "null",
+  .Bool(v) => if v { "true" } else { "false" },
+  .Int(v) => v.to_string(),
+  .Float(v) => v.to_string(),
+  .Str(v) => quote(v),
+  .Arr(items) => "[${items.map(stringify).join(",")}]",
+  .Obj(fields) => {
+    let pairs = fields.entries().map(p => "${quote(p.0)}:${stringify(p.1)}")
+    "{${pairs.join(",")}}"
+  }
+}
+
+pub fn object(fields: List[(String, Json)]) -> Json / {} {
+  .Obj(Map[String, Json].build { out => fields.for_each(p => ignore(out.insert(p.0, p.1))) })
+}

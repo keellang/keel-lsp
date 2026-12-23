@@ -1,0 +1,28 @@
+format = 1
+manifest_digest = "blake256:d8cef56450d42c76ee8fdac7b4d67f08c17887e66fe652076d497a7768186c09"
+
+[[package]]
+id = "p0"
+name = "keel_lsp"
+version = "1.0.0"
+source = "root"
+dependencies = ["keel_compiler=p2", "std=p1"]
+
+[[package]]
+id = "p1"
+name = "std"
+version = "1.2.0"
+source = "builtin"
+builtin = "std"
+dependencies = []
+
+[[package]]
+id = "p2"
+name = "keel_compiler"
+version = "1.2.0"
+source = "git"
+git = "https://github.com/keellang/keel"
+subdir = "compiler"
+commit = "fb1f71b10a076c938df2a6e42bed7c28d4fe360d"
+content_digest = "blake256:147867a5d63a9b2e924babf386f3732021bf9c76cb723c128ba6f9c206690878"
+dependencies = ["std=p1"]

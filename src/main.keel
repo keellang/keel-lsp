@@ -1,0 +1,34 @@
+package keel_lsp version "1.0.0"
+module main
+
+import package std module io
+import package std module path
+import package keel_compiler module pkg_host.pkg_cache as cache
+import package keel_compiler module pkg_host.pkg_manager as pm
+import package keel_compiler module pkg_host.git_transport as git
+import module lsp_db
+import module lsp_server
+
+const version: String = "keel-lsp 1.0.0"
+const help_text: String = "keel-lsp 1.0.0\nUsage: keel-lsp [--version | --help]\n\nWith no arguments, serves JSON-RPC over stdio."
+
+fn run_server() -> Int / {IO, Mut} {
+  let srv = lsp_server.create()
+  pm.install_frozen_loader(false, cache.resolve_cache_root, loader => lsp_db.set_frozen_loader(lsp_server.get_db(srv), loader))
+  lsp_server.run_stdio_with(srv)
+}
+
+pub fn main(args: List[String]) -> Int / {IO, Mut} {
+  if args.len == 0 { return run_server() }
+  if args.len == 1 {
+    match args[0] {
+      "--version" => { ignore(io.println(version)); return 0 },
+      "-v" => { ignore(io.println(version)); return 0 },
+      "--help" => { ignore(io.println(help_text)); return 0 },
+      "-h" => { ignore(io.println(help_text)); return 0 },
+      _ => unit
+    }
+  }
+  ignore(io.eprintln("keel-lsp: unknown option(s): ${args.join(" ")}\nTry --help for usage."))
+  2
+}

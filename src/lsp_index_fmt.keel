@@ -1,0 +1,411 @@
+package keel_lsp version "1.0.0"
+module lsp_index_fmt
+
+import package keel_compiler module syntax.ast
+
+pub enum SymbolKind {
+  SKFunction, SKMethod, SKConstant, SKStruct, SKClass, SKEnum,
+  SKEnumMember, SKInterface, SKField, SKNamespace, SKVariable
+}
+
+pub fn symbol_kind_to_int(k: SymbolKind) -> Int / {} = match k {
+  .SKNamespace => 3, .SKClass => 5, .SKMethod => 6, .SKField => 8,
+  .SKEnum => 10, .SKInterface => 11, .SKFunction => 12, .SKVariable => 13,
+  .SKConstant => 14, .SKEnumMember => 22, .SKStruct => 23
+}
+
+pub enum CompletionKind {
+  CKMethod, CKFunction, CKField, CKVariable, CKClass, CKInterface,
+  CKModule, CKEnum, CKKeyword, CKEnumMember, CKConstant, CKStruct
+}
+
+pub fn completion_kind_to_int(k: CompletionKind) -> Int / {} = match k {
+  .CKMethod => 2, .CKFunction => 3, .CKField => 5, .CKVariable => 6,
+  .CKClass => 7, .CKInterface => 8, .CKModule => 9, .CKEnum => 13,
+  .CKKeyword => 14, .CKEnumMember => 20, .CKConstant => 21, .CKStruct => 22
+}
+
+pub fn completion_kind_of_symbol(k: SymbolKind) -> CompletionKind / {} = match k {
+  .SKFunction => .CKFunction, .SKMethod => .CKMethod, .SKConstant => .CKConstant,
+  .SKStruct => .CKStruct, .SKClass => .CKClass, .SKEnum => .CKEnum,
+  .SKEnumMember => .CKEnumMember, .SKInterface => .CKInterface, .SKField => .CKField,
+  .SKNamespace => .CKModule, .SKVariable => .CKVariable
+}
+
+pub record CompletionItem(ci_label: String, ci_kind: CompletionKind, ci_detail: String)
+
+pub fn fmt_vis(v: ast.Vis) -> String / {} = match v { .Public => "pub ", .Internal => "" }
+
+pub fn fmt_bound(b: ast.CapBound) -> String / {} = match b {
+  .BoundAny => "", .BoundSendable => ": Sendable", .BoundData => ": Data", .BoundEffect => ": Effect"
+}
+
+pub fn fmt_eff_opt(eff: Option[List[ast.EffectTag]]) -> String / {} = match eff {
+  .None => "",
+  .Some(es) if es.len == 0 => " / {}",
+  .Some(es) if es.len == 1 => " / ${ast.effect_name(es[0])}",
+  .Some(es) => " / {${es.map(ast.effect_name).join(", ")}}"
+}
+
+pub fn fmt_typ(t: ast.Typ) -> String / {} = match t {
+  .TTuple(ts, _) => "(${ts.map(fmt_typ).join(", ")})",
+  .TNamed(p, args, _) => {
+    let base = p.join(".")
+    if args.len == 0 { base } else { "${base}[${args.map(fmt_typ).join(", ")}]" }
+  },
+  .TFn(sendable, ps, ret, effs, _, _) => {
+    let pfx = if sendable { "Sendable " } else { "" }
+    "${pfx}fn(${ps.map(fmt_param_typ).join(", ")}) -> ${fmt_typ(ret)}${fmt_eff_opt(effs)}"
+  }
+}
+
+pub fn fmt_param_typ(pt: ast.ParamTyp) -> String / {} = match pt {
+  .PTValue(t) => fmt_typ(t),
+  .PTScoped(is_mut, t, _) => "${if is_mut { "scoped mut " } else { "scoped " }}${fmt_typ(t)}",
+  .PTScopedFn(ps, ret, effs, _, _) =>
+    "scoped fn(${ps.map(fmt_param_typ).join(", ")}) -> ${fmt_typ(ret)}${fmt_eff_opt(effs)}"
+}
+
+pub fn fmt_iface_ref(ir: ast.IfaceRef) -> String / {} {
+  let base = ir.ir_path.join(".")
+  if ir.ir_args.len == 0 { base } else { "${base}[${ir.ir_args.map(fmt_typ).join(", ")}]" }
+}
+
+pub fn fmt_req(r: ast.Requirement) -> String / {} = "${fmt_iface_ref(r.req_iface)} for ${fmt_typ(r.req_subject)}"
+
+pub fn fmt_tparams(tps: List[ast.TypeParam]) -> String / {} =
+  if tps.len == 0 { "" } else { "[${tps.map(tp => "${tp.tp_name}${fmt_bound(tp.tp_bound)}").join(", ")}]" }
+
+pub fn fmt_param(p: ast.Param) -> String / {} = match p {
+  .PVal(name, pt, _) => "${name}: ${fmt_param_typ(pt)}",
+  .PUsing(name, req, _) => "using ${name}: ${fmt_req(req)}"
+}
+
+pub fn fmt_field(fd: ast.FieldDecl) -> String / {} =
+  "${if fd.f_mut { "mut " } else { "" }}${fd.f_name}: ${fmt_typ(fd.f_typ)}"
+
+pub fn fmt_fn_sig(s: ast.FnSig) -> String / {} {
+  let ps = List[String].build { out =>
+    if s.sig_has_self { out.push("self") }
+    s.sig_params.for_each(p => out.push(fmt_param(p)))
+  }
+  let wh = if s.sig_where.len == 0 { "" }
+    else { " where ${s.sig_where.map(w => "${w.w_name}: ${fmt_req(w.w_req)}").join(", ")}" }
+  let ret_s = match s.sig_ret { .None => "", .Some(t) => " -> ${fmt_typ(t)}" }
+  let uns = if s.sig_unsafe { "unsafe " } else { "" }
+  "${fmt_vis(s.sig_vis)}${uns}fn ${s.sig_name}${fmt_tparams(s.sig_tparams)}(${ps.join(", ")})${ret_s}${wh}${fmt_eff_opt(s.sig_effects)}"
+}
+
+pub fn fmt_enum_case(ec: ast.EnumCase) -> String / {} =
+  if ec.ec_fields.len == 0 { ec.ec_name } else { "${ec.ec_name}(${ec.ec_fields.map(fmt_field).join(", ")})" }
+
+pub fn trim_ascii(s: String) -> String / {} {
+  let b = s.bytes()
+  let mut i = 0
+  let mut j = b.len
+  while i < j && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) { i = i + 1 }
+  while j > i && (b[j - 1] == 32 || b[j - 1] == 9 || b[j - 1] == 10 || b[j - 1] == 13) { j = j - 1 }
+  match b[i..<j].to_string() { .Ok(v) => v, .Err(_) => "" }
+}
+
+pub fn starts_with(s: String, pfx: String) -> Bool / {} {
+  let sb = s.bytes()
+  let pb = pfx.bytes()
+  sb.len >= pb.len && sb[0..<pb.len] == pb
+}
+
+pub fn sub_from(s: String, start: Int) -> String / {} {
+  let b = s.bytes()
+  if start >= b.len { return "" }
+  match b[start..<b.len].to_string() { .Ok(v) => v, .Err(_) => "" }
+}
+
+pub fn strip_type_args(ty_str: String) -> String / {} {
+  let b = ty_str.bytes()
+  let mut i = 0
+  while i < b.len {
+    if b[i] == 91 {
+      return match b[0..<i].to_string() { .Ok(v) => v, .Err(_) => ty_str }
+    }
+    i = i + 1
+  }
+  ty_str
+}
+
+pub fn owner_lookup_name(owner: String) -> String / {} {
+  let trimmed = trim_ascii(owner)
+  let inner = if starts_with(trimmed, "scoped mut ") { trim_ascii(sub_from(trimmed, 11)) }
+    else if starts_with(trimmed, "scoped ") { trim_ascii(sub_from(trimmed, 7)) }
+    else { trimmed }
+  strip_type_args(inner)
+}
+
+pub fn dedup_completions(items: List[CompletionItem]) -> List[CompletionItem] / Mut {
+  let seen = MutSet[String].new()
+  let out = MutList[CompletionItem].new()
+  let mut i = 0
+  while i < items.len {
+    let it = items[i]
+    if !seen.contains(it.ci_label) {
+      ignore(seen.insert(it.ci_label))
+      out.push(it)
+    }
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn mk(kind: CompletionKind, detail: String, label: String) -> CompletionItem / {} = CompletionItem(label, kind, detail)
+fn meth(detail: String, label: String) -> CompletionItem / {} = CompletionItem(label, .CKMethod, detail)
+fn fld(detail: String, label: String) -> CompletionItem / {} = CompletionItem(label, .CKField, detail)
+fn ctor(detail: String, label: String) -> CompletionItem / {} = CompletionItem(label, .CKEnumMember, detail)
+
+pub fn prelude_items() -> List[CompletionItem] / {} = List[CompletionItem].build { out =>
+  ["Unit", "Bool", "Int", "Float", "Rune", "String", "Bytes", "Range", "Failure", "Never"]
+    .for_each(n => out.push(mk(.CKStruct, "primitive type", n)))
+  ["Option", "Result", "List", "Set", "Map", "MutList", "MutSet", "MutMap",
+   "Atomic", "Mutex", "Channel", "Task", "ByteSlice", "MutexGuard", "HashState"]
+    .for_each(n => out.push(mk(.CKClass, "built-in generic type", n)))
+  out.push(mk(.CKInterface, "prelude interface", "Eq"))
+  out.push(mk(.CKInterface, "prelude interface", "Hashable"))
+  out.push(mk(.CKInterface, "prelude interface", "Show"))
+  out.push(mk(.CKEnum, "prelude enum Bounce[T]", "Bounce"))
+  out.push(mk(.CKFunction, "fn trampoline[T](initial: Bounce[T]) -> T / {}", "trampoline"))
+  out.push(mk(.CKFunction, "fn trace(msg: String) -> Unit / IO", "trace"))
+  out.push(mk(.CKFunction, "fn panic(msg: String) -> Never", "panic"))
+  out.push(mk(.CKFunction, "fn ignore[T](value: T) -> Unit", "ignore"))
+  out.push(mk(.CKFunction, "fn ref_eq[T](a: T, b: T) -> Bool", "ref_eq"))
+  out.push(mk(.CKModule, "built-in file I/O namespace", "io"))
+  out.push(mk(.CKModule, "built-in async networking namespace", "net"))
+  out.push(mk(.CKModule, "built-in async namespace", "async"))
+  out.push(mk(.CKModule, "built-in parallel namespace", "par"))
+}
+
+pub fn keyword_items() -> List[CompletionItem] / {} = [
+  "pub", "internal", "fn", "const", "record", "class", "enum", "interface",
+  "witness", "extension", "constraint", "import", "let", "mut", "defer", "use",
+  "if", "else", "while", "loop", "break", "continue", "return", "match",
+  "unsafe", "recover", "await", "true", "false", "unit", "scoped", "using",
+  "where", "for", "self", "Data", "Sendable", "Effect", "IO", "Async", "Mut"
+].map(kw => CompletionItem(kw, .CKKeyword, "keyword"))
+
+pub fn builtin_members_for_owner(owner: String) -> List[CompletionItem] / {} {
+  let trimmed = trim_ascii(owner)
+  let empty: List[CompletionItem] = []
+  if starts_with(trimmed, "scoped mut ") {
+    let inner = trim_ascii(sub_from(trimmed, 11))
+    return match strip_type_args(inner) {
+      "Bytes" => [
+        fld("len: Int", "len"),
+        meth("fn push_byte(self, byte: Int) -> Unit", "push_byte"),
+        meth("fn set_byte(self, index: Int, byte: Int) -> Unit", "set_byte"),
+        meth("fn push_string(self, s: String) -> Unit", "push_string"),
+        meth("fn push_slice(self, slice: scoped ByteSlice) -> Unit", "push_slice"),
+        meth("fn with_slice(self, range: Range, f: scoped fn(scoped ByteSlice) -> R / E) -> R / E", "with_slice")
+      ],
+      "List" => [
+        fld("len: Int", "len"),
+        meth("fn get(self, index: Int) -> Option[T]", "get"),
+        meth("fn push(self, value: T) -> Unit", "push"),
+        meth("fn pop(self) -> Option[T]", "pop"),
+        meth("fn set(self, index: Int, value: T) -> Unit", "set")
+      ],
+      "Set" => [
+        meth("fn contains(self, key: K) -> Bool", "contains"),
+        meth("fn insert(self, key: K) -> Bool", "insert"),
+        meth("fn remove(self, key: K) -> Bool", "remove")
+      ],
+      "Map" => [
+        meth("fn entries(self) -> List[(K, V)]", "entries"),
+        meth("fn get(self, key: K) -> Option[V]", "get"),
+        meth("fn contains(self, key: K) -> Bool", "contains"),
+        meth("fn insert(self, key: K, value: V) -> Option[V]", "insert"),
+        meth("fn remove(self, key: K) -> Option[V]", "remove")
+      ],
+      _ => empty
+    }
+  }
+  let base_raw = if starts_with(trimmed, "scoped ") { trim_ascii(sub_from(trimmed, 7)) } else { trimmed }
+  match strip_type_args(base_raw) {
+    "Unit" => [meth("fn show(self) -> String", "show")],
+    "Bool" => [meth("fn show(self) -> String", "show"), meth("fn to_string(self) -> String", "to_string")],
+    "Rune" => [meth("fn show(self) -> String", "show"), meth("fn to_string(self) -> String", "to_string")],
+    "Int" => [
+      meth("fn show(self) -> String", "show"), meth("fn to_string(self) -> String", "to_string"),
+      meth("fn to_float(self) -> Float", "to_float"),
+      meth("fn checked_add(self, rhs: Int) -> Option[Int]", "checked_add"),
+      meth("fn checked_sub(self, rhs: Int) -> Option[Int]", "checked_sub"),
+      meth("fn checked_mul(self, rhs: Int) -> Option[Int]", "checked_mul"),
+      meth("fn checked_div(self, rhs: Int) -> Option[Int]", "checked_div"),
+      meth("fn checked_rem(self, rhs: Int) -> Option[Int]", "checked_rem"),
+      meth("fn checked_shl(self, rhs: Int) -> Option[Int]", "checked_shl"),
+      meth("fn checked_shr(self, rhs: Int) -> Option[Int]", "checked_shr"),
+      meth("fn checked_ushr(self, rhs: Int) -> Option[Int]", "checked_ushr"),
+      meth("fn checked_neg(self) -> Option[Int]", "checked_neg"),
+      meth("fn wrapping_add(self, rhs: Int) -> Int", "wrapping_add"),
+      meth("fn wrapping_sub(self, rhs: Int) -> Int", "wrapping_sub"),
+      meth("fn wrapping_mul(self, rhs: Int) -> Int", "wrapping_mul"),
+      meth("fn wrapping_div(self, rhs: Int) -> Int", "wrapping_div"),
+      meth("fn wrapping_rem(self, rhs: Int) -> Int", "wrapping_rem"),
+      meth("fn wrapping_shl(self, rhs: Int) -> Int", "wrapping_shl"),
+      meth("fn wrapping_shr(self, rhs: Int) -> Int", "wrapping_shr"),
+      meth("fn wrapping_ushr(self, rhs: Int) -> Int", "wrapping_ushr"),
+      meth("fn wrapping_neg(self) -> Int", "wrapping_neg"),
+      meth("fn saturating_add(self, rhs: Int) -> Int", "saturating_add"),
+      meth("fn saturating_sub(self, rhs: Int) -> Int", "saturating_sub"),
+      meth("fn saturating_mul(self, rhs: Int) -> Int", "saturating_mul"),
+      meth("fn saturating_div(self, rhs: Int) -> Int", "saturating_div"),
+      meth("fn saturating_neg(self) -> Int", "saturating_neg")
+    ],
+    "Float" => [
+      meth("fn show(self) -> String", "show"), meth("fn to_string(self) -> String", "to_string"),
+      meth("fn to_int(self) -> Int", "to_int"), meth("fn to_bits(self) -> Int", "to_bits")
+    ],
+    "String" => [
+      meth("fn show(self) -> String", "show"), meth("fn byte_len(self) -> Int", "byte_len"),
+      meth("fn concat(self, other: String) -> String", "concat"), meth("fn bytes(self) -> Bytes", "bytes"),
+      meth("fn runes(self) -> List[Rune]", "runes"), meth("fn rune_spans(self) -> List[(Rune, Int, Int)]", "rune_spans")
+    ],
+    "Bytes" => [
+      fld("len: Int", "len"), meth("fn byte_at(self, index: Int) -> Int", "byte_at"),
+      meth("fn to_string(self) -> Result[String, String]", "to_string"),
+      meth("fn with_slice(self, range: Range, f: scoped fn(scoped ByteSlice) -> R / E) -> R / E", "with_slice")
+    ],
+    "U8x16" => [
+      meth("fn extract(self, lane: Int) -> Int", "extract"),
+      meth("fn replace(self, lane: Int, value: Int) -> U8x16", "replace"),
+      meth("fn add(self, other: U8x16) -> U8x16", "add"),
+      meth("fn sub(self, other: U8x16) -> U8x16", "sub"),
+      meth("fn sat_add(self, other: U8x16) -> U8x16", "sat_add"),
+      meth("fn sat_sub(self, other: U8x16) -> U8x16", "sat_sub"),
+      meth("fn sum_u64(self) -> Int", "sum_u64"),
+      meth("fn to_bytes(self) -> Bytes", "to_bytes")
+    ],
+    "I32x4" => [
+      meth("fn extract(self, lane: Int) -> Int", "extract"),
+      meth("fn replace(self, lane: Int, value: Int) -> I32x4", "replace"),
+      meth("fn add(self, other: I32x4) -> I32x4", "add"),
+      meth("fn sub(self, other: I32x4) -> I32x4", "sub"),
+      meth("fn mul(self, other: I32x4) -> I32x4", "mul"),
+      meth("fn sat_add(self, other: I32x4) -> I32x4", "sat_add"),
+      meth("fn sat_sub(self, other: I32x4) -> I32x4", "sat_sub"),
+      meth("fn wrapping_sum(self) -> Int", "wrapping_sum"),
+      meth("fn to_bytes(self) -> Bytes", "to_bytes")
+    ],
+    "I64x2" => [
+      meth("fn extract(self, lane: Int) -> Int", "extract"),
+      meth("fn replace(self, lane: Int, value: Int) -> I64x2", "replace"),
+      meth("fn add(self, other: I64x2) -> I64x2", "add"),
+      meth("fn sub(self, other: I64x2) -> I64x2", "sub"),
+      meth("fn mul(self, other: I64x2) -> I64x2", "mul"),
+      meth("fn wrapping_sum(self) -> Int", "wrapping_sum"),
+      meth("fn to_bytes(self) -> Bytes", "to_bytes")
+    ],
+    "F64x2" => [
+      meth("fn extract(self, lane: Int) -> Float", "extract"),
+      meth("fn replace(self, lane: Int, value: Float) -> F64x2", "replace"),
+      meth("fn add(self, other: F64x2) -> F64x2", "add"),
+      meth("fn sub(self, other: F64x2) -> F64x2", "sub"),
+      meth("fn mul(self, other: F64x2) -> F64x2", "mul"),
+      meth("fn div(self, other: F64x2) -> F64x2", "div"),
+      meth("fn min(self, other: F64x2) -> F64x2", "min"),
+      meth("fn max(self, other: F64x2) -> F64x2", "max"),
+      meth("fn sqrt(self) -> F64x2", "sqrt"),
+      meth("fn sum(self) -> Float", "sum"),
+      meth("fn to_bits(self) -> I64x2", "to_bits"),
+      meth("fn to_bytes(self) -> Bytes", "to_bytes")
+    ],
+    "Range" => [fld("start: Int", "start"), fld("stop: Int", "stop"), fld("len: Int", "len"), fld("inclusive: Bool", "inclusive")],
+    "Failure" => [fld("primary: String", "primary"), fld("suppressed: List[String]", "suppressed")],
+    "List" => List[CompletionItem].build { out =>
+      out.push(fld("len: Int", "len"))
+      out.push(meth("fn get(self, index: Int) -> Option[T]", "get"))
+      out.push(meth("fn for_each(self, f: scoped fn(T) -> Unit / E) -> Unit / E", "for_each"))
+      out.push(meth("fn map(self, f: scoped fn(T) -> R / E) -> List[R] / E", "map"))
+      if base_raw == "List" || base_raw == "List[String]" {
+        out.push(meth("fn join(self, sep: String) -> String", "join"))
+      }
+    },
+    "Set" => [fld("len: Int", "len"), meth("fn contains(self, key: K) -> Bool", "contains")],
+    "Map" => [
+      fld("len: Int", "len"), meth("fn entries(self) -> List[(K, V)]", "entries"),
+      meth("fn get(self, key: K) -> Option[V]", "get"), meth("fn contains(self, key: K) -> Bool", "contains")
+    ],
+    "MutList" => [
+      fld("len: Int", "len"), meth("fn get(self, index: Int) -> Option[T]", "get"),
+      meth("fn push(self, value: T) -> Unit / Mut", "push"), meth("fn pop(self) -> Option[T] / Mut", "pop"),
+      meth("fn set(self, index: Int, value: T) -> Unit / Mut", "set"), meth("fn snapshot(self) -> List[T]", "snapshot")
+    ],
+    "MutSet" => [
+      fld("len: Int", "len"), meth("fn contains(self, key: K) -> Bool", "contains"),
+      meth("fn insert(self, key: K) -> Bool / Mut", "insert"), meth("fn remove(self, key: K) -> Bool / Mut", "remove"),
+      meth("fn snapshot(self) -> Set[K]", "snapshot")
+    ],
+    "MutMap" => [
+      fld("len: Int", "len"), meth("fn entries(self) -> List[(K, V)]", "entries"),
+      meth("fn get(self, key: K) -> Option[V]", "get"), meth("fn contains(self, key: K) -> Bool", "contains"),
+      meth("fn insert(self, key: K, value: V) -> Option[V] / Mut", "insert"),
+      meth("fn remove(self, key: K) -> Option[V] / Mut", "remove"),
+      meth("fn snapshot(self) -> Map[K, V]", "snapshot")
+    ],
+    "ByteSlice" => [fld("len: Int", "len"), meth("fn byte_at(self, index: Int) -> Int", "byte_at")],
+    "HashState" => [meth("fn write_int(self, value: Int) -> Unit", "write_int"), meth("fn write_bytes(self, value: Bytes) -> Unit", "write_bytes")],
+    "MutexGuard" => [meth("fn get(self) -> S", "get"), meth("fn set(self, value: S) -> Unit / Mut", "set")],
+    "Atomic" => List[CompletionItem].build { out =>
+      out.push(meth("fn load(self) -> T", "load"))
+      out.push(meth("fn store(self, value: T) -> Unit / Mut", "store"))
+      out.push(meth("fn compare_exchange(self, expected: T, desired: T) -> Result[T, T] / Mut", "compare_exchange"))
+      if base_raw == "Atomic" || base_raw == "Atomic[Int]" {
+        out.push(meth("fn fetch_add(self, delta: Int) -> Int / Mut", "fetch_add"))
+      }
+    },
+    "Mutex" => [meth("fn with_lock(self, f: scoped fn(scoped MutexGuard[S]) -> R / E) -> R / E", "with_lock")],
+    "Channel" => [
+      meth("fn send(self, value: T) -> Unit / Async", "send"),
+      meth("fn recv(self) -> Option[T] / Async", "recv"),
+      meth("fn close(self) -> Unit / Mut", "close")
+    ],
+    "Task" => [meth("fn join(self) -> Result[T, Failure] / Async", "join"), meth("fn cancel(self) -> Unit / Mut", "cancel")],
+    "Option" => [ctor("Option.Some(value: T)", "Some"), ctor("Option.None", "None")],
+    "Result" => [ctor("Result.Ok(value: T)", "Ok"), ctor("Result.Err(error: E)", "Err")],
+    "Bounce" => [ctor("Bounce.Done(value: T)", "Done"), ctor("Bounce.More(step: fn() -> Bounce[T])", "More")],
+    "async" => [
+      meth("fn scope(f: scoped fn(scoped AsyncScope) -> R / E) -> R / {Async, E}", "scope"),
+      meth("fn spawn(f: Sendable fn() -> R / {IO, Async, Mut}) -> Task[R] / Async", "spawn")
+    ],
+    "io" => [
+      meth("fn println(msg: String) -> Result[Unit, String] / IO", "println"),
+      meth("fn eprintln(msg: String) -> Result[Unit, String] / IO", "eprintln"),
+      meth("fn read_stdin() -> Result[String, String] / IO", "read_stdin"),
+      meth("fn read_file(path: String) -> Result[String, String] / IO", "read_file"),
+      meth("fn write_file(path: String, text: String) -> Result[Unit, String] / IO", "write_file"),
+      meth("fn get_env(name: String) -> Result[Option[String], String] / IO", "get_env"),
+      meth("fn current_dir() -> Result[String, String] / IO", "current_dir"),
+      meth("fn read_dir(path: String) -> Result[List[String], String] / IO", "read_dir"),
+      meth("fn create_dir(path: String) -> Result[Unit, String] / IO", "create_dir"),
+      meth("fn remove_dir(path: String) -> Result[Unit, String] / IO", "remove_dir"),
+      meth("fn remove_file(path: String) -> Result[Unit, String] / IO", "remove_file"),
+      meth("fn rename(src: String, dst: String) -> Result[Unit, String] / IO", "rename"),
+      meth("fn metadata(path: String) -> Result[(String, Int), String] / IO", "metadata"),
+      meth("fn run(program: String, args: List[String]) -> Result[(Int, Bytes, Bytes), String] / IO", "run")
+    ],
+    "net" => [
+      meth("fn tcp_listen(host: String, port: Int) -> Result[Int, String] / {IO, Async}", "tcp_listen"),
+      meth("fn tcp_accept(listener: Int) -> Result[(Int, String, Int), String] / {IO, Async}", "tcp_accept"),
+      meth("fn tcp_connect(host: String, port: Int) -> Result[Int, String] / {IO, Async}", "tcp_connect"),
+      meth("fn tcp_read(stream: Int, max_bytes: Int) -> Result[Bytes, String] / {IO, Async}", "tcp_read"),
+      meth("fn tcp_write(stream: Int, data: Bytes) -> Result[Int, String] / {IO, Async}", "tcp_write"),
+      meth("fn sleep_ms(ms: Int) -> Result[Unit, String] / {IO, Async}", "sleep_ms"),
+      meth("fn close(handle: Int) -> Result[Unit, String] / IO", "close"),
+      meth("fn shutdown_write(stream: Int) -> Result[Unit, String] / IO", "shutdown_write"),
+      meth("fn local_addr(handle: Int) -> Result[(String, Int), String] / IO", "local_addr"),
+      meth("fn peer_addr(stream: Int) -> Result[(String, Int), String] / IO", "peer_addr"),
+      meth("fn tcp_set_nodelay(stream: Int, enabled: Bool) -> Result[Unit, String] / IO", "tcp_set_nodelay")
+    ],
+    "par" => [
+      meth("fn map(xs: List[T], f: Sendable fn(T) -> R / {}) -> List[R]", "map"),
+      meth("fn reduce(xs: List[T], op: Sendable fn(T, T) -> T / {}) -> Option[T]", "reduce")
+    ],
+    _ => empty
+  }
+}

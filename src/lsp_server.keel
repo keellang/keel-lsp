@@ -1,0 +1,768 @@
+package keel_lsp version "1.0.0"
+module lsp_server
+
+import package std module io
+import package std module fs as std_fs
+import package std module env
+import package std module process as proc
+import package std module path
+import package keel_compiler module pkg_host.git_transport as git
+import package keel_compiler module support.diag
+import package keel_compiler module pkg.paths
+import package keel_compiler module pkg.resolved_graph as rg
+import package keel_compiler module pkg.text
+import module lsp_db as db_mod
+import module lsp_db_fs as fs
+import module lsp_index as idx
+import module lsp_index_fmt as fmt
+import module lsp_json as j
+import module lsp_pos as pos
+import package keel_compiler module check.sig_sites as sigs
+
+pub enum LifecycleState {
+  Uninitialized,
+  Running,
+  Shutdown,
+  Exited(clean: Bool)
+}
+
+pub class Server(
+  db: db_mod.LspDb,
+  line_cache: MutMap[String, (String, pos.LineIndex)],
+  dep_diag_uris: MutMap[String, List[String]],
+  mut state: LifecycleState
+)
+
+pub fn create() -> Server / Mut = Server(
+  db_mod.create(),
+  MutMap[String, (String, pos.LineIndex)].new(),
+  MutMap[String, List[String]].new(),
+  .Uninitialized
+)
+
+pub fn create_with_frozen_loader(
+  loader: fn(String) -> Result[Option[rg.ResolvedGraph], diag.Diag] / {IO, Mut}
+) -> Server / Mut {
+  let srv = create()
+  db_mod.set_frozen_loader(srv.db, loader)
+  srv
+}
+
+pub fn get_db(srv: Server) -> db_mod.LspDb / {} = srv.db
+
+pub fn is_shutdown(srv: Server) -> Bool / {} = match srv.state {
+  .Shutdown => true,
+  .Exited(true) => true,
+  _ => false
+}
+
+pub fn should_exit(srv: Server) -> Bool / {} = match srv.state {
+  .Exited(_) => true,
+  _ => false
+}
+
+pub fn exit_code(srv: Server) -> Int / {} = match srv.state {
+  .Shutdown => 0,
+  .Exited(true) => 0,
+  _ => 1
+}
+
+fn line_index_for(srv: Server, uri: String) -> Option[pos.LineIndex] / {IO, Mut} {
+  match db_mod.source_text(srv.db, uri) {
+    .None => {
+      ignore(srv.line_cache.remove(uri))
+      .None
+    },
+    .Some(src) => {
+      match srv.line_cache.get(uri) {
+        .Some((cached, lidx)) if cached == src => return .Some(lidx),
+        _ => unit
+      }
+      let lidx = pos.build_line_index(src)
+      ignore(srv.line_cache.insert(uri, (src, lidx)))
+      .Some(lidx)
+    }
+  }
+}
+
+fn pos_json(p: pos.Pos) -> j.Json / {} =
+  j.object([("line", .Int(p.line)), ("character", .Int(p.character))])
+
+fn range_json(r: pos.LspRange) -> j.Json / {} =
+  j.object([("start", pos_json(r.start_pos)), ("end", pos_json(r.end_pos))])
+
+fn zero_range() -> pos.LspRange / {} = pos.LspRange(pos.Pos(0, 0), pos.Pos(0, 0))
+
+fn max_int(a: Int, b: Int) -> Int / {} = if a > b { a } else { b }
+fn min_int(a: Int, b: Int) -> Int / {} = if a < b { a } else { b }
+
+fn span_to_range_opt(idx_opt: Option[pos.LineIndex], sp: diag.Span) -> pos.LspRange / {} =
+  match idx_opt {
+    .Some(lidx) => pos.span_to_range(lidx, sp),
+    .None => {
+      let line = max_int(0, sp.line - 1)
+      let ch = max_int(0, sp.col - 1)
+      pos.LspRange(pos.Pos(line, ch), pos.Pos(line, ch))
+    }
+  }
+
+fn location_json(srv: Server, fallback_uri: String, sp: diag.Span) -> j.Json / {IO, Mut} {
+  let loc_uri = if sp.source == "" { fallback_uri } else { sp.source }
+  let lidx_opt = line_index_for(srv, loc_uri)
+  j.object([("uri", .Str(loc_uri)), ("range", range_json(span_to_range_opt(lidx_opt, sp)))])
+}
+
+fn diagnostic_json(srv: Server, uri: String, d: diag.Diag) -> j.Json / {IO, Mut} {
+  let (primary_span, secondary_locs): (diag.Span, List[(String, diag.Span)]) =
+    if d.locations.len == 0 { (diag.no_span(), []) }
+    else { (d.locations[0].1, d.locations[1..<d.locations.len]) }
+  let primary_uri = if primary_span.source == "" { uri } else { primary_span.source }
+  let primary_range = span_to_range_opt(line_index_for(srv, primary_uri), primary_span)
+  let fields = MutList[(String, j.Json)].new()
+  fields.push(("range", range_json(primary_range)))
+  fields.push(("severity", .Int(1)))
+  fields.push(("code", .Str(d.code)))
+  fields.push(("source", .Str("keel")))
+  fields.push(("message", .Str(d.message)))
+  if secondary_locs.len > 0 {
+    let rel = MutList[j.Json].new()
+    let mut i = 0
+    while i < secondary_locs.len {
+      let (label, sp) = secondary_locs[i]
+      let msg = if label == "" { d.message } else { label }
+      rel.push(j.object([("location", location_json(srv, uri, sp)), ("message", .Str(msg))]))
+      i = i + 1
+    }
+    fields.push(("relatedInformation", .Arr(rel.snapshot())))
+  }
+  j.object(fields.snapshot())
+}
+
+fn doc_symbol_json(idx_opt: Option[pos.LineIndex], sym: idx.DocSymbol) -> j.Json / {} {
+  let full_r = span_to_range_opt(idx_opt, sym.ds_span)
+  let sel_sp = sym.ds_selection_span
+  let s = max_int(sym.ds_span.start, sel_sp.start)
+  let e = min_int(sym.ds_span.stop, max_int(s, sel_sp.stop))
+  let clamped_sel_sp = sel_sp.copy(start = s, stop = e)
+  let sel_r = span_to_range_opt(idx_opt, clamped_sel_sp)
+  let kids = sym.ds_children.map(c => doc_symbol_json(idx_opt, c))
+  j.object([
+    ("name", .Str(sym.ds_name)),
+    ("detail", .Str(sym.ds_detail)),
+    ("kind", .Int(fmt.symbol_kind_to_int(sym.ds_kind))),
+    ("range", range_json(full_r)),
+    ("selectionRange", range_json(sel_r)),
+    ("children", .Arr(kids))
+  ])
+}
+
+fn completion_item_json(ci: fmt.CompletionItem) -> j.Json / {} =
+  j.object([
+    ("label", .Str(ci.ci_label)),
+    ("kind", .Int(fmt.completion_kind_to_int(ci.ci_kind))),
+    ("detail", .Str(ci.ci_detail))
+  ])
+
+fn response_ok(id: j.Json, result: j.Json) -> String / {} =
+  j.stringify(j.object([("jsonrpc", .Str("2.0")), ("id", id), ("result", result)]))
+
+fn response_error(id: j.Json, code: Int, message: String) -> String / {} =
+  j.stringify(j.object([
+    ("jsonrpc", .Str("2.0")),
+    ("id", id),
+    ("error", j.object([("code", .Int(code)), ("message", .Str(message))]))
+  ]))
+
+fn notification(method_name: String, params: j.Json) -> String / {} =
+  j.stringify(j.object([
+    ("jsonrpc", .Str("2.0")),
+    ("method", .Str(method_name)),
+    ("params", params)
+  ]))
+
+fn publish_diagnostics_msg(srv: Server, uri: String, diags: List[diag.Diag]) -> String / {IO, Mut} {
+  let items = MutList[j.Json].new()
+  let mut i = 0
+  while i < diags.len {
+    items.push(diagnostic_json(srv, uri, diags[i]))
+    i = i + 1
+  }
+  notification("textDocument/publishDiagnostics", j.object([
+    ("uri", .Str(uri)),
+    ("diagnostics", .Arr(items.snapshot()))
+  ]))
+}
+
+fn primary_uri_of(fallback_uri: String, d: diag.Diag) -> String / {} =
+  if d.locations.len > 0 && d.locations[0].1.source != "" { d.locations[0].1.source } else { fallback_uri }
+
+fn list_contains(xs: List[String], target: String) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len {
+    if xs[i] == target { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn publish_diagnostics_routed(srv: Server, uri: String, diags: List[diag.Diag]) -> List[String] / {IO, Mut} {
+  let own = MutList[diag.Diag].new()
+  let foreign = MutMap[String, MutList[diag.Diag]].new()
+  let foreign_order = MutList[String].new()
+  let mut i = 0
+  while i < diags.len {
+    let d = diags[i]
+    let p_uri = primary_uri_of(uri, d)
+    if p_uri == uri {
+      own.push(d)
+    } else {
+      match foreign.get(p_uri) {
+        .Some(lst) => lst.push(d),
+        .None => {
+          foreign_order.push(p_uri)
+          let lst = MutList[diag.Diag].new()
+          lst.push(d)
+          ignore(foreign.insert(p_uri, lst))
+        }
+      }
+    }
+    i = i + 1
+  }
+  let new_foreign_uris = foreign_order.snapshot()
+  let prev_foreign_uris: List[String] = match srv.dep_diag_uris.get(uri) { .Some(xs) => xs, .None => [] }
+  if new_foreign_uris.len == 0 { ignore(srv.dep_diag_uris.remove(uri)) }
+  else { ignore(srv.dep_diag_uris.insert(uri, new_foreign_uris)) }
+  let open_uris = db_mod.open_doc_uris(srv.db)
+  let out = MutList[String].new()
+  out.push(publish_diagnostics_msg(srv, uri, own.snapshot()))
+  i = 0
+  while i < new_foreign_uris.len {
+    let fu = new_foreign_uris[i]
+    let ds: List[diag.Diag] = match foreign.get(fu) { .Some(lst) => lst.snapshot(), .None => [] }
+    out.push(publish_diagnostics_msg(srv, fu, ds))
+    i = i + 1
+  }
+  i = 0
+  while i < prev_foreign_uris.len {
+    let cu = prev_foreign_uris[i]
+    if !list_contains(new_foreign_uris, cu) && !list_contains(open_uris, cu) {
+      out.push(publish_diagnostics_msg(srv, cu, []))
+    }
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn extract_uri(params: j.Json) -> Option[String] / {} =
+  match j.obj_obj(params, "textDocument") {
+    .Some(td) => j.obj_str(td, "uri"),
+    .None => .None
+  }
+
+fn extract_position(params: j.Json) -> Option[pos.Pos] / {} =
+  match j.obj_obj(params, "position") {
+    .Some(p) => match (j.obj_int(p, "line"), j.obj_int(p, "character")) {
+      (.Some(line), .Some(ch)) => .Some(pos.Pos(line, ch)),
+      _ => .None
+    },
+    .None => .None
+  }
+
+fn extract_uri_and_offset(srv: Server, params: j.Json) -> Option[(String, Int, pos.LineIndex)] / {IO, Mut} =
+  match (extract_uri(params), extract_position(params)) {
+    (.Some(uri), .Some(p)) => match line_index_for(srv, uri) {
+      .Some(lidx) => .Some((uri, pos.pos_to_offset(lidx, p), lidx)),
+      .None => .None
+    },
+    _ => .None
+  }
+
+fn capabilities_json() -> j.Json / {} =
+  j.object([
+    ("capabilities", j.object([
+      ("textDocumentSync", .Int(1)),
+      ("hoverProvider", .Bool(true)),
+      ("definitionProvider", .Bool(true)),
+      ("documentSymbolProvider", .Bool(true)),
+      ("inlayHintProvider", .Bool(true)),
+      ("documentFormattingProvider", .Bool(true)),
+      ("completionProvider", j.object([("triggerCharacters", .Arr([.Str(".")]))]))
+    ])),
+    ("serverInfo", j.object([
+      ("name", .Str("keel-lsp")),
+      ("version", .Str("1.0.0"))
+    ]))
+  ])
+
+fn file_exists(path_name: String) -> Bool / IO =
+  match std_fs.is_file(path_name) { .Ok(true) => true, _ => false }
+
+fn formatter_candidates() -> List[String] / IO {
+  let win = env.platform().0 == "windows"
+  let ext = if win { ".exe" } else { "" }
+  let configured = git.env_value("KEEL_FMT_BIN")
+  let home = if git.trim(git.env_value("KEEL_HOME")) != "" { git.env_value("KEEL_HOME") }
+    else if git.trim(git.env_value("HOME")) != "" { path.join(git.env_value("HOME"), ".keel") }
+    else { path.join(git.env_value("USERPROFILE"), ".keel") }
+  let sibling = match env.executable_path() {
+    .Ok(p) => path.join(path.dirname(p), "keel-fmt${ext}"),
+    .Err(_) => ""
+  }
+  let path_dirs = text.split(git.env_value("PATH"), if win { 59 } else { 58 })
+  let path_hits = List[String].build { out =>
+    let mut i = 0
+    while i < path_dirs.len {
+      let d = git.trim(path_dirs[i])
+      if d != "" { out.push(path.join(d, "keel-fmt${ext}")) }
+      i = i + 1
+    }
+  }
+  List[String].build { out =>
+    if configured != "" { out.push(configured) }
+    if home != "" { out.push(path.join(home, "bin/keel-fmt${ext}")) }
+    if sibling != "" { out.push(sibling) }
+    path_hits.for_each(x => out.push(x))
+  }
+}
+
+fn find_formatter() -> Option[String] / IO {
+  let candidates = formatter_candidates()
+  let mut i = 0
+  while i < candidates.len {
+    if file_exists(candidates[i]) { return .Some(candidates[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn handle_formatting(srv: Server, id: j.Json, params: j.Json) -> List[String] / {IO, Mut} {
+  match extract_uri(params) {
+    .None => [response_error(id, -32602, "missing textDocument.uri")],
+    .Some(uri) => match db_mod.source_text(srv.db, uri) {
+      .None => [response_error(id, -32602, "document is not open: ${uri}")],
+      .Some(original) => match find_formatter() {
+        .None => [response_error(id, -32603, "keel-fmt not found; install keel-fmt or set KEEL_FMT_BIN")],
+        .Some(bin) => match proc.run_with(bin, ["--stdin"], original.bytes(), [], .None, 0) {
+          .Err(msg) => [response_error(id, -32603, "keel-fmt failed: ${msg}")],
+          .Ok(out) => {
+            let code = out.code
+            let stdout = out.stdout
+            let stderr = out.stderr
+            let err_text = match stderr.to_string() { .Ok(v) => v, .Err(_) => "formatter failed" }
+            if code != 0 { return [response_error(id, -32603, "keel-fmt failed: ${err_text}")] }
+            match stdout.to_string() {
+              .Err(_) => [response_error(id, -32603, "keel-fmt returned invalid UTF-8")],
+              .Ok(formatted) if formatted == original => [response_ok(id, .Arr([]))],
+              .Ok(formatted) => {
+                let end = pos.offset_to_pos(pos.build_line_index(original), original.byte_len())
+                let edit = j.object([
+                  ("range", range_json(pos.LspRange(pos.Pos(0, 0), end))),
+                  ("newText", .Str(formatted))
+                ])
+                [response_ok(id, .Arr([edit]))]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+fn workspace_sibling_diags(srv: Server, skip_uri: String) -> List[String] / {IO, Mut} {
+  match db_mod.workspace_root(srv.db) {
+    .None => return [],
+    .Some(_) => unit
+  }
+  let uris = db_mod.open_doc_uris(srv.db)
+  let out = MutList[String].new()
+  let mut i = 0
+  while i < uris.len {
+    let u = uris[i]
+    if u != skip_uri {
+      let ds = db_mod.diagnostics(srv.db, u)
+      publish_diagnostics_routed(srv, u, ds).for_each(m => out.push(m))
+    }
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn concat_lists(a: List[String], b: List[String]) -> List[String] / {} = List[String].build { out =>
+  a.for_each(x => out.push(x))
+  b.for_each(x => out.push(x))
+}
+
+fn handle_did_open(srv: Server, params: j.Json) -> List[String] / {IO, Mut} =
+  match j.obj_obj(params, "textDocument") {
+    .Some(td) => match (j.obj_str(td, "uri"), j.obj_str(td, "text")) {
+      (.Some(uri), .Some(src)) => {
+        db_mod.open_doc(srv.db, uri, src)
+        let diags = db_mod.diagnostics(srv.db, uri)
+        concat_lists(publish_diagnostics_routed(srv, uri, diags), workspace_sibling_diags(srv, uri))
+      },
+      _ => []
+    },
+    .None => []
+  }
+
+fn handle_did_change(srv: Server, params: j.Json) -> List[String] / {IO, Mut} =
+  match (extract_uri(params), j.obj_arr(params, "contentChanges")) {
+    (.Some(uri), .Some(changes)) if changes.len > 0 => {
+      let last = changes[changes.len - 1]
+      match j.obj_str(last, "text") {
+        .Some(src) => {
+          db_mod.change_doc(srv.db, uri, src)
+          let diags = db_mod.diagnostics(srv.db, uri)
+          concat_lists(publish_diagnostics_routed(srv, uri, diags), workspace_sibling_diags(srv, uri))
+        },
+        .None => []
+      }
+    },
+    _ => []
+  }
+
+fn handle_did_save(srv: Server, params: j.Json) -> List[String] / {IO, Mut} =
+  match extract_uri(params) {
+    .None => [],
+    .Some(uri) => {
+      match j.obj_str(params, "text") {
+        .Some(src) => db_mod.change_doc(srv.db, uri, src),
+        .None => unit
+      }
+      let diags = db_mod.diagnostics(srv.db, uri)
+      concat_lists(publish_diagnostics_routed(srv, uri, diags), workspace_sibling_diags(srv, uri))
+    }
+  }
+
+fn handle_did_close(srv: Server, params: j.Json) -> List[String] / {IO, Mut} =
+  match extract_uri(params) {
+    .None => [],
+    .Some(uri) => {
+      db_mod.close_doc(srv.db, uri)
+      ignore(srv.line_cache.remove(uri))
+      let prev_foreign: List[String] = match srv.dep_diag_uris.get(uri) { .Some(xs) => xs, .None => [] }
+      ignore(srv.dep_diag_uris.remove(uri))
+      let open_uris = db_mod.open_doc_uris(srv.db)
+      let out = MutList[String].new()
+      out.push(publish_diagnostics_msg(srv, uri, []))
+      let mut i = 0
+      while i < prev_foreign.len {
+        let u = prev_foreign[i]
+        if !list_contains(open_uris, u) {
+          out.push(publish_diagnostics_msg(srv, u, []))
+        }
+        i = i + 1
+      }
+      workspace_sibling_diags(srv, uri).for_each(m => out.push(m))
+      out.snapshot()
+    }
+  }
+
+fn handle_hover(srv: Server, id: j.Json, params: j.Json) -> List[String] / {IO, Mut} =
+  match extract_uri_and_offset(srv, params) {
+    .None => [response_ok(id, .Null)],
+    .Some((uri, offset, lidx)) => match db_mod.hover(srv.db, uri, offset) {
+      .None => [response_ok(id, .Null)],
+      .Some(h) => {
+        let contents = j.object([("kind", .Str("markdown")), ("value", .Str(h.hover_markdown))])
+        let obj = if h.hover_span == diag.no_span() {
+          j.object([("contents", contents)])
+        } else {
+          j.object([("contents", contents), ("range", range_json(pos.span_to_range(lidx, h.hover_span)))])
+        }
+        [response_ok(id, obj)]
+      }
+    }
+  }
+
+fn handle_definition(srv: Server, id: j.Json, params: j.Json) -> List[String] / {IO, Mut} =
+  match extract_uri_and_offset(srv, params) {
+    .None => [response_ok(id, .Null)],
+    .Some((uri, offset, _)) => match db_mod.definition(srv.db, uri, offset) {
+      .None => [response_ok(id, .Null)],
+      .Some(d) => {
+        let target_idx = line_index_for(srv, d.def_uri)
+        let r = if d.def_span == diag.no_span() { zero_range() } else { span_to_range_opt(target_idx, d.def_span) }
+        [response_ok(id, j.object([("uri", .Str(d.def_uri)), ("range", range_json(r))]))]
+      }
+    }
+  }
+
+fn handle_document_symbol(srv: Server, id: j.Json, params: j.Json) -> List[String] / {IO, Mut} =
+  match extract_uri(params) {
+    .None => [response_error(id, -32602, "missing textDocument.uri")],
+    .Some(uri) => {
+      let lidx_opt = line_index_for(srv, uri)
+      let syms = db_mod.document_symbols(srv.db, uri)
+      [response_ok(id, .Arr(syms.map(s => doc_symbol_json(lidx_opt, s))))]
+    }
+  }
+
+fn handle_completion(srv: Server, id: j.Json, params: j.Json) -> List[String] / {IO, Mut} =
+  match extract_uri_and_offset(srv, params) {
+    .None => {
+      let items = idx.fallback_completions()
+      [response_ok(id, .Arr(items.map(completion_item_json)))]
+    },
+    .Some((uri, offset, _)) => {
+      let items = db_mod.completions(srv.db, uri, offset)
+      [response_ok(id, .Arr(items.map(completion_item_json)))]
+    }
+  }
+
+fn position_at(obj: j.Json, key: String) -> Option[pos.Pos] / {} =
+  match j.obj_obj(obj, key) {
+    .Some(p) => match (j.obj_int(p, "line"), j.obj_int(p, "character")) {
+      (.Some(line), .Some(ch)) => .Some(pos.Pos(line, ch)),
+      _ => .None
+    },
+    .None => .None
+  }
+
+// Byte-offset window of the request `range`; the whole document when absent/invalid.
+fn hint_window(params: j.Json, lidx: pos.LineIndex) -> (Int, Int) / {} =
+  match j.obj_obj(params, "range") {
+    .Some(r) => match (position_at(r, "start"), position_at(r, "end")) {
+      (.Some(s), .Some(e)) => (pos.pos_to_offset(lidx, s), pos.pos_to_offset(lidx, e)),
+      _ => (0, lidx.raw.len)
+    },
+    .None => (0, lidx.raw.len)
+  }
+
+fn inlay_hint_json(lidx: pos.LineIndex, h: sigs.Hint) -> j.Json / {} =
+  j.object([
+    ("position", pos_json(pos.offset_to_pos(lidx, h.h_offset))),
+    ("label", .Str(h.h_label)),
+    ("kind", .Int(1)),
+    ("paddingLeft", .Bool(h.h_pad_left)),
+    ("paddingRight", .Bool(false))
+  ])
+
+fn handle_inlay_hint(srv: Server, id: j.Json, params: j.Json) -> List[String] / {IO, Mut} =
+  match extract_uri(params) {
+    .None => [response_error(id, -32602, "missing textDocument.uri")],
+    .Some(uri) => match line_index_for(srv, uri) {
+      .None => [response_ok(id, .Arr([]))],
+      .Some(lidx) => {
+        let (lo, hi) = hint_window(params, lidx)
+        let hints = db_mod.inlay_hints(srv.db, uri, lo, hi)
+        [response_ok(id, .Arr(hints.map(h => inlay_hint_json(lidx, h))))]
+      }
+    }
+  }
+
+fn dispatch_running(srv: Server, id_opt: Option[j.Json], params: j.Json, method_name: String) -> List[String] / {IO, Mut} =
+  match method_name {
+    "initialize" => match id_opt {
+      .Some(id) => [response_error(id, -32600, "Server already initialized")],
+      .None => []
+    },
+    "initialized" => [],
+    "shutdown" => {
+      srv.state = .Shutdown
+      match id_opt { .Some(id) => [response_ok(id, .Null)], .None => [] }
+    },
+    "exit" => { srv.state = .Exited(false); [] },
+    "textDocument/didOpen" => handle_did_open(srv, params),
+    "textDocument/didChange" => handle_did_change(srv, params),
+    "textDocument/didSave" => handle_did_save(srv, params),
+    "textDocument/didClose" => handle_did_close(srv, params),
+    "textDocument/hover" => match id_opt { .Some(id) => handle_hover(srv, id, params), .None => [] },
+    "textDocument/definition" => match id_opt { .Some(id) => handle_definition(srv, id, params), .None => [] },
+    "textDocument/documentSymbol" => match id_opt { .Some(id) => handle_document_symbol(srv, id, params), .None => [] },
+    "textDocument/completion" => match id_opt { .Some(id) => handle_completion(srv, id, params), .None => [] },
+    "textDocument/inlayHint" => match id_opt { .Some(id) => handle_inlay_hint(srv, id, params), .None => [] },
+    "textDocument/formatting" => match id_opt { .Some(id) => handle_formatting(srv, id, params), .None => [] },
+    _ => match id_opt {
+      .Some(id) => [response_error(id, -32601, "method not found: ${method_name}")],
+      .None => []
+    }
+  }
+
+fn extract_init_root(params: j.Json) -> Option[String] / {} {
+  match j.obj_str(params, "rootUri") {
+    .Some(u) => return db_mod.uri_to_path(u),
+    .None => unit
+  }
+  match j.obj_str(params, "rootPath") {
+    .Some(p) if p != "" => return .Some(p),
+    _ => unit
+  }
+  match j.obj_arr(params, "workspaceFolders") {
+    .Some(fs) if fs.len > 0 => match j.obj_str(fs[0], "uri") {
+      .Some(u) => db_mod.uri_to_path(u),
+      .None => .None
+    },
+    _ => .None
+  }
+}
+
+fn dispatch_message(srv: Server, msg: j.Json) -> List[String] / {IO, Mut} {
+  let id_opt = j.obj_get(msg, "id")
+  let params = match j.obj_get(msg, "params") { .Some(p) => p, .None => j.object([]) }
+  let method_name = match j.obj_str(msg, "method") {
+    .Some(m) => m,
+    .None => return match id_opt {
+      .Some(id) => [response_error(id, -32600, "missing JSON-RPC method")],
+      .None => []
+    }
+  }
+  match srv.state {
+    .Uninitialized => match method_name {
+      "initialize" => match id_opt {
+        .None => [],
+        .Some(id) => {
+          match extract_init_root(params) {
+            .Some(rp) => db_mod.set_workspace_root(srv.db, .Some(rp)),
+            .None => unit
+          }
+          srv.state = .Running
+          [response_ok(id, capabilities_json())]
+        }
+      },
+      "exit" => { srv.state = .Exited(false); [] },
+      _ => match id_opt {
+        .Some(id) => [response_error(id, -32002, "Server not initialized")],
+        .None => []
+      }
+    },
+    .Running => dispatch_running(srv, id_opt, params, method_name),
+    .Shutdown => match method_name {
+      "exit" => { srv.state = .Exited(true); [] },
+      _ => match id_opt {
+        .Some(id) => [response_error(id, -32600, "Server is shutting down")],
+        .None => []
+      }
+    },
+    .Exited(_) => match method_name {
+      "exit" => [],
+      _ => match id_opt {
+        .Some(id) => [response_error(id, -32600, "Server is shutting down")],
+        .None => []
+      }
+    }
+  }
+}
+
+pub fn handle_request_json(srv: Server, raw: String) -> List[String] / {IO, Mut} =
+  match j.parse(raw) {
+    .Err(err) => [response_error(.Null, -32700, "parse error: ${err}")],
+    .Ok(msg) => match msg {
+      .Obj(_) => dispatch_message(srv, msg),
+      _ => [response_error(.Null, -32600, "JSON-RPC message must be an object")]
+    }
+  }
+
+// ---- Content-Length framing ----
+
+const max_frame_bytes: Int = 67108864
+
+pub fn encode_frame(payload: String) -> String / {} =
+  "Content-Length: ${payload.byte_len()}\r\n\r\n${payload}"
+
+fn strip_cr(line: String) -> String / {} {
+  let b = line.bytes()
+  if b.len > 0 && b[b.len - 1] == 13 { text.decode(b[0..<(b.len - 1)]) } else { line }
+}
+
+enum ParsedHeader { HeaderIgnore, HeaderValidLength(n: Int), HeaderInvalidLength }
+enum LengthAcc { LenNone, LenValid(n: Int), LenInvalid }
+
+fn is_ascii_digits(s: String) -> Bool / {} {
+  let b = s.bytes()
+  if b.len == 0 { return false }
+  let mut i = 0
+  while i < b.len {
+    if b[i] < 48 || b[i] > 57 { return false }
+    i = i + 1
+  }
+  true
+}
+
+fn find_colon(s: String) -> Option[Int] / {} {
+  let b = s.bytes()
+  let mut i = 0
+  while i < b.len {
+    if b[i] == 58 { return .Some(i) }
+    i = i + 1
+  }
+  .None
+}
+
+fn parse_content_length_header(line: String) -> ParsedHeader / {} =
+  match find_colon(line) {
+    .None => .HeaderIgnore,
+    .Some(colon) => {
+      let raw = line.bytes()
+      let key = paths.lower(fmt.trim_ascii(text.decode(raw[0..<colon])))
+      if key == "content-length" {
+        let v = fmt.trim_ascii(text.decode(raw[(colon + 1)..<raw.len]))
+        if !is_ascii_digits(v) { return .HeaderInvalidLength }
+        match fs.parse_nonneg_int(v) {
+          .Some(n) if n >= 0 && n <= max_frame_bytes => .HeaderValidLength(n),
+          _ => .HeaderInvalidLength
+        }
+      } else { .HeaderIgnore }
+    }
+  }
+
+fn accumulate_content_length(acc: LengthAcc, line: String) -> LengthAcc / {} =
+  match (acc, parse_content_length_header(line)) {
+    (.LenInvalid, _) => .LenInvalid,
+    (_, .HeaderInvalidLength) => .LenInvalid,
+    (_, .HeaderIgnore) => acc,
+    (.LenNone, .HeaderValidLength(n)) => .LenValid(n),
+    (.LenValid(prev), .HeaderValidLength(n)) => if prev == n { .LenValid(prev) } else { .LenInvalid }
+  }
+
+fn read_frame() -> Option[String] / IO {
+  let mut content_len: LengthAcc = .LenNone
+  let mut saw_any = false
+  loop {
+    match io.read_stdin_line() {
+      .Ok(.Some(raw_line)) => {
+        let line = strip_cr(raw_line)
+        if line == "" {
+          if saw_any { break }
+        } else {
+          content_len = accumulate_content_length(content_len, line)
+          saw_any = true
+        }
+      },
+      _ => return .None
+    }
+  }
+  match content_len {
+    .LenValid(n) if n >= 0 && n <= max_frame_bytes => match io.read_stdin_bytes(n) {
+      .Ok(b) if b.len == n => match b.to_string() { .Ok(s) => .Some(s), .Err(_) => .None },
+      _ => .None
+    },
+    _ => .None
+  }
+}
+
+fn write_frame(payload: String) -> Result[Unit, String] / IO =
+  io.write_stdout_bytes(encode_frame(payload).bytes())
+
+pub fn run_stdio_with(srv: Server) -> Int / {IO, Mut} {
+  loop {
+    if should_exit(srv) { return exit_code(srv) }
+    match read_frame() {
+      .None => return exit_code(srv),
+      .Some(payload) => {
+        let outgoing = handle_request_json(srv, payload)
+        db_mod.reset_stats(srv.db)
+        let mut i = 0
+        while i < outgoing.len {
+          match write_frame(outgoing[i]) {
+            .Ok(_) => unit,
+            .Err(_) => return exit_code(srv)
+          }
+          i = i + 1
+        }
+      }
+    }
+  }
+}
+
+pub fn run_stdio() -> Int / {IO, Mut} = run_stdio_with(create())

@@ -1,0 +1,1108 @@
+package keel_lsp version "1.0.0"
+module lsp_index
+
+import package keel_compiler module support.diag
+import package keel_compiler module syntax.ast
+import module lsp_index_fmt as fmt
+
+pub record DocSymbol(
+  ds_name: String,
+  ds_detail: String,
+  ds_kind: fmt.SymbolKind,
+  ds_span: diag.Span,
+  ds_selection_span: diag.Span,
+  ds_children: List[DocSymbol]
+)
+
+pub enum DefKind {
+  DKFn, DKMethod(owner: String), DKConst, DKRecord, DKClass, DKEnum,
+  DKEnumCase(owner: String), DKField(owner: String), DKInterface, DKWitness,
+  DKExtension, DKConstraint, DKParam, DKLocal, DKLocalFn, DKTypeParam
+}
+
+pub record DefInfo(def_name: String, def_kind: DefKind, def_span: diag.Span, def_detail: String)
+pub record RefEntry(ref_span: diag.Span, ref_target: DefInfo)
+pub record MemberRef(mref_span: diag.Span, mref_recv_span: diag.Span, mref_name: String, mref_owner_hint: Option[String])
+pub record ScopeBinding(sb_name: String, sb_kind: fmt.SymbolKind, sb_detail: String, sb_scope: diag.Span, sb_decl_start: Int)
+
+pub record Index(
+  doc_symbols: List[DocSymbol],
+  top_defs: List[DefInfo],
+  all_defs: List[DefInfo],
+  refs: List[RefEntry],
+  bracket_type_refs: List[(diag.Span, List[RefEntry])],
+  eff_ref_spans: List[(diag.Span, Option[DefInfo])],
+  qual_type_refs: List[(List[String], String, diag.Span)],
+  member_refs: List[MemberRef],
+  members_by_owner: List[(String, DefInfo)],
+  scope_bindings: List[ScopeBinding]
+)
+
+fn is_valid_span(sp: diag.Span) -> Bool / {} = sp.stop > sp.start || sp.line > 0
+
+fn span_union(a: diag.Span, b: diag.Span) -> diag.Span / {} {
+  if !is_valid_span(a) { return b }
+  if !is_valid_span(b) { return a }
+  let first = if a.start <= b.start { a } else { b }
+  let stop = if a.stop >= b.stop { a.stop } else { b.stop }
+  first.copy(stop = stop)
+}
+
+fn extend_span(base: diag.Span, children: List[DocSymbol]) -> diag.Span / {} {
+  let mut acc = base
+  let mut i = 0
+  while i < children.len { acc = span_union(acc, children[i].ds_span); i = i + 1 }
+  acc
+}
+
+pub fn span_contains_half_open(sp: diag.Span, off: Int) -> Bool / {} = sp.start <= off && off < sp.stop
+pub fn span_contains_closed(sp: diag.Span, off: Int) -> Bool / {} = sp.start <= off && off <= sp.stop
+fn span_len(sp: diag.Span) -> Int / {} = if sp.stop > sp.start { sp.stop - sp.start } else { 0 }
+
+fn min_int(a: Int, b: Int) -> Int / {} = if a < b { a } else { b }
+
+fn target_type_name(t: ast.Typ) -> Option[String] / {} = match t {
+  .TNamed(parts, _, _) if parts.len > 0 => .Some(parts[parts.len - 1]),
+  _ => .None
+}
+
+class Builder(
+  mut top_env: Map[String, DefInfo],
+  mut type_env: Map[String, DefInfo],
+  mut eff_env: Map[String, DefInfo],
+  all_defs: MutList[DefInfo],
+  refs: MutList[RefEntry],
+  bracket_type_refs: MutList[(diag.Span, List[RefEntry])],
+  eff_ref_spans: MutList[(diag.Span, Option[DefInfo])],
+  qual_type_refs: MutList[(List[String], String, diag.Span)],
+  member_refs: MutList[MemberRef],
+  members_by_owner: MutList[(String, DefInfo)],
+  scope_bindings: MutList[ScopeBinding]
+)
+
+fn empty_map() -> Map[String, DefInfo] / {} = Map[String, DefInfo].build { _ => unit }
+
+fn map_with(m: Map[String, DefInfo], k: String, v: DefInfo) -> Map[String, DefInfo] / {} =
+  Map[String, DefInfo].build { out =>
+    m.entries().for_each(p => ignore(out.insert(p.0, p.1)))
+    ignore(out.insert(k, v))
+  }
+
+fn add_def(b: Builder, d: DefInfo) -> Unit / Mut = b.all_defs.push(d)
+fn add_ref(b: Builder, sp: diag.Span, target: DefInfo) -> Unit / Mut {
+  if is_valid_span(sp) { b.refs.push(RefEntry(sp, target)) }
+}
+fn add_member(b: Builder, owner: String, d: DefInfo) -> Unit / Mut = b.members_by_owner.push((owner, d))
+fn add_member_ref(b: Builder, sp: diag.Span, recv_span: diag.Span, name: String, owner_hint: Option[String]) -> Unit / Mut {
+  if is_valid_span(sp) { b.member_refs.push(MemberRef(sp, recv_span, name, owner_hint)) }
+}
+fn add_scope_binding(b: Builder, sb: ScopeBinding) -> Unit / Mut = b.scope_bindings.push(sb)
+
+fn lookup_type_def(b: Builder, name: String) -> Option[DefInfo] / Mut = match b.type_env.get(name) {
+  .Some(d) => .Some(d),
+  .None => match b.top_env.get(name) {
+    .Some(d) => match d.def_kind {
+      .DKRecord => .Some(d), .DKClass => .Some(d), .DKEnum => .Some(d),
+      .DKInterface => .Some(d), .DKConstraint => .Some(d), _ => .None
+    },
+    .None => .None
+  }
+}
+
+fn lookup_iface_def(b: Builder, name: String) -> Option[DefInfo] / Mut = match b.top_env.get(name) {
+  .Some(d) => match d.def_kind {
+    .DKInterface => .Some(d), .DKConstraint => .Some(d), _ => .None
+  },
+  .None => .None
+}
+
+fn walk_effect_spans(b: Builder, spans: List[(String, diag.Span)]) -> Unit / Mut {
+  let mut i = 0
+  while i < spans.len {
+    let (name, sp) = spans[i]
+    if is_valid_span(sp) {
+      let target = b.eff_env.get(name)
+      b.eff_ref_spans.push((sp, target))
+      match target { .Some(d) => add_ref(b, sp, d), .None => unit }
+    }
+    i = i + 1
+  }
+}
+
+fn walk_typ(b: Builder, t: ast.Typ) -> Unit / Mut = match t {
+  .TTuple(ts, _) => ts.for_each(x => walk_typ(b, x)),
+  .TNamed(p, args, at) => {
+    if p.len == 1 {
+      let name = p[0]
+      match lookup_type_def(b, name) {
+        .Some(target) => {
+          let head_span = if args.len == 0 { at } else { at.copy(stop = min_int(at.stop, at.start + name.byte_len())) }
+          add_ref(b, head_span, target)
+        },
+        .None => unit
+      }
+    } else if p.len >= 2 && is_valid_span(at) {
+      let name = p[p.len - 1]
+      let prefix = p[0..<p.len - 1]
+      let head_len = p.join(".").byte_len()
+      let head_span = if args.len == 0 { at } else { at.copy(stop = min_int(at.stop, at.start + head_len)) }
+      b.qual_type_refs.push((prefix, name, head_span))
+    }
+    args.for_each(x => walk_typ(b, x))
+  },
+  .TFn(_, ps, ret, _, eff_spans, _) => {
+    ps.for_each(x => walk_param_typ(b, x))
+    walk_typ(b, ret)
+    walk_effect_spans(b, eff_spans)
+  }
+}
+
+fn walk_param_typ(b: Builder, pt: ast.ParamTyp) -> Unit / Mut = match pt {
+  .PTValue(t) => walk_typ(b, t),
+  .PTScoped(_, t, _) => walk_typ(b, t),
+  .PTScopedFn(ps, ret, _, eff_spans, _) => {
+    ps.for_each(x => walk_param_typ(b, x))
+    walk_typ(b, ret)
+    walk_effect_spans(b, eff_spans)
+  }
+}
+
+fn collect_bracket_typ(b: Builder, out: MutList[RefEntry], t: ast.Typ) -> Unit / Mut = match t {
+  .TTuple(ts, _) => ts.for_each(x => collect_bracket_typ(b, out, x)),
+  .TNamed(p, args, at) => {
+    if p.len == 1 {
+      let name = p[0]
+      let head_span = if args.len == 0 { at } else { at.copy(stop = min_int(at.stop, at.start + name.byte_len())) }
+      match lookup_type_def(b, name) {
+        .Some(target) if is_valid_span(head_span) => out.push(RefEntry(head_span, target)),
+        _ => unit
+      }
+    }
+    args.for_each(x => collect_bracket_typ(b, out, x))
+  },
+  .TFn(_, ps, ret, _, eff_spans, _) => {
+    ps.for_each(x => collect_bracket_pt(b, out, x))
+    collect_bracket_typ(b, out, ret)
+    eff_spans.for_each(pair => match b.eff_env.get(pair.0) {
+      .Some(target) if is_valid_span(pair.1) => out.push(RefEntry(pair.1, target)),
+      _ => unit
+    })
+  }
+}
+
+fn collect_bracket_pt(b: Builder, out: MutList[RefEntry], pt: ast.ParamTyp) -> Unit / Mut = match pt {
+  .PTValue(t) => collect_bracket_typ(b, out, t),
+  .PTScoped(_, t, _) => collect_bracket_typ(b, out, t),
+  .PTScopedFn(ps, ret, _, eff_spans, _) => {
+    ps.for_each(x => collect_bracket_pt(b, out, x))
+    collect_bracket_typ(b, out, ret)
+    eff_spans.for_each(pair => match b.eff_env.get(pair.0) {
+      .Some(target) if is_valid_span(pair.1) => out.push(RefEntry(pair.1, target)),
+      _ => unit
+    })
+  }
+}
+
+fn collect_bracket_expr(b: Builder, out: MutList[RefEntry], e: ast.Expr) -> Unit / Mut = match e.node {
+  .EVar(name) => match lookup_type_def(b, name) {
+    .Some(target) if is_valid_span(e.at) => out.push(RefEntry(e.at, target)),
+    _ => unit
+  },
+  .EIndex(base, i) => { collect_bracket_expr(b, out, base); collect_bracket_expr(b, out, i) },
+  .ECall(callee, targs, args) if args.len == 0 && targs.len > 0 => {
+    collect_bracket_expr(b, out, callee)
+    targs.for_each(x => collect_bracket_typ(b, out, x))
+  },
+  .ETuple(xs) => xs.for_each(x => collect_bracket_expr(b, out, x)),
+  _ => unit
+}
+
+fn walk_iface_ref(b: Builder, ir: ast.IfaceRef) -> Unit / Mut {
+  if ir.ir_path.len == 1 {
+    let name = ir.ir_path[0]
+    match lookup_iface_def(b, name) {
+      .Some(target) => {
+        let head_span = if ir.ir_args.len == 0 { ir.ir_at } else { ir.ir_at.copy(stop = min_int(ir.ir_at.stop, ir.ir_at.start + name.byte_len())) }
+        add_ref(b, head_span, target)
+      },
+      .None => unit
+    }
+  } else if ir.ir_path.len >= 2 && is_valid_span(ir.ir_at) {
+    let name = ir.ir_path[ir.ir_path.len - 1]
+    let prefix = ir.ir_path[0..<ir.ir_path.len - 1]
+    let head_len = ir.ir_path.join(".").byte_len()
+    let head_span = if ir.ir_args.len == 0 { ir.ir_at } else { ir.ir_at.copy(stop = min_int(ir.ir_at.stop, ir.ir_at.start + head_len)) }
+    b.qual_type_refs.push((prefix, name, head_span))
+  }
+  ir.ir_args.for_each(x => walk_typ(b, x))
+}
+
+fn walk_req(b: Builder, r: ast.Requirement) -> Unit / Mut {
+  walk_iface_ref(b, r.req_iface)
+  walk_typ(b, r.req_subject)
+}
+
+fn add_where_items(b: Builder, scope: diag.Span, env: Map[String, DefInfo], items: List[ast.WhereItem]) -> Map[String, DefInfo] / Mut {
+  let mut acc = env
+  let mut i = 0
+  while i < items.len {
+    let wh = items[i]
+    walk_req(b, wh.w_req)
+    let detail = "${wh.w_name}: ${fmt.fmt_req(wh.w_req)}"
+    let d = DefInfo(wh.w_name, .DKParam, wh.w_at, detail)
+    add_def(b, d)
+    add_scope_binding(b, ScopeBinding(wh.w_name, .SKVariable, detail, scope, wh.w_at.start))
+    acc = map_with(acc, wh.w_name, d)
+    i = i + 1
+  }
+  acc
+}
+
+fn push_tparams(b: Builder, scope: diag.Span, tps: List[ast.TypeParam]) -> (Map[String, DefInfo], Map[String, DefInfo]) / Mut {
+  let prev_t = b.type_env
+  let prev_e = b.eff_env
+  let mut t_env = prev_t
+  let mut e_env = prev_e
+  let mut i = 0
+  while i < tps.len {
+    let tp = tps[i]
+    let detail = "type ${tp.tp_name}${fmt.fmt_bound(tp.tp_bound)}"
+    let d = DefInfo(tp.tp_name, .DKTypeParam, tp.tp_at, detail)
+    add_def(b, d)
+    add_scope_binding(b, ScopeBinding(tp.tp_name, .SKInterface, detail, scope, tp.tp_at.start))
+    t_env = map_with(t_env, tp.tp_name, d)
+    if tp.tp_bound == ast.CapBound.BoundEffect { e_env = map_with(e_env, tp.tp_name, d) }
+    i = i + 1
+  }
+  b.type_env = t_env
+  b.eff_env = e_env
+  (prev_t, prev_e)
+}
+
+fn walk_pattern(b: Builder, env: Map[String, DefInfo], scope: diag.Span, is_mut: Bool, typ_opt: Option[ast.Typ], pat: ast.Pattern) -> Map[String, DefInfo] / Mut =
+  match pat.pat_node {
+    .PatWild => env,
+    .PatLit(_) => env,
+    .PatVar(name) => {
+      let typ_suffix = match typ_opt { .Some(t) => ": ${fmt.fmt_typ(t)}", .None => "" }
+      let detail = "${if is_mut { "let mut " } else { "let " }}${name}${typ_suffix}"
+      let d = DefInfo(name, .DKLocal, pat.pat_at, detail)
+      add_def(b, d)
+      add_scope_binding(b, ScopeBinding(name, .SKVariable, detail, scope, pat.pat_at.start))
+      map_with(env, name, d)
+    },
+    .PatTuple(ps) => {
+      let mut acc = env
+      let mut i = 0
+      while i < ps.len { acc = walk_pattern(b, acc, scope, is_mut, .None, ps[i]); i = i + 1 }
+      acc
+    },
+    .PatCtor(prefix, tag, args) => {
+      let owner_hint: Option[String] = if prefix.len == 1 { .Some(prefix[0]) } else { .None }
+      let head_len = (if prefix.len == 0 { 1 } else { prefix.join(".").byte_len() + 1 }) + tag.byte_len()
+      let tag_span = if args.len == 0 { pat.pat_at } else { pat.pat_at.copy(stop = min_int(pat.pat_at.stop, pat.pat_at.start + head_len)) }
+      add_member_ref(b, tag_span, diag.no_span(), tag, owner_hint)
+      let mut acc = env
+      let mut i = 0
+      while i < args.len { acc = walk_pattern(b, acc, scope, is_mut, .None, args[i]); i = i + 1 }
+      acc
+    }
+  }
+
+fn concat_syms(a: List[DocSymbol], b: List[DocSymbol]) -> List[DocSymbol] / {} = List[DocSymbol].build { out =>
+  a.for_each(x => out.push(x))
+  b.for_each(x => out.push(x))
+}
+
+fn walk_fn_body(b: Builder, env: Map[String, DefInfo], top_env: Map[String, DefInfo],
+                self_owner: Option[(String, DefInfo)], fn_d: ast.FnDecl) -> List[DocSymbol] / Mut {
+  let scope = fn_d.fn_at
+  let (prev_t, prev_e) = push_tparams(b, scope, fn_d.fn_sig.sig_tparams)
+  defer { b.type_env = prev_t; b.eff_env = prev_e }
+  let mut cur = env
+  if fn_d.fn_sig.sig_has_self {
+    match self_owner {
+      .Some((owner_name, owner_def)) => {
+        add_scope_binding(b, ScopeBinding("self", .SKVariable, "self: ${owner_name}", scope, fn_d.fn_sig.sig_at.start))
+        cur = map_with(cur, "self", owner_def)
+      },
+      .None => unit
+    }
+  }
+  let mut i = 0
+  while i < fn_d.fn_sig.sig_params.len {
+    let p = fn_d.fn_sig.sig_params[i]
+    let detail = fmt.fmt_param(p)
+    match p {
+      .PVal(pname, ptyp, pat) => {
+        walk_param_typ(b, ptyp)
+        let d = DefInfo(pname, .DKParam, pat, detail)
+        add_def(b, d)
+        add_scope_binding(b, ScopeBinding(pname, .SKVariable, detail, scope, pat.start))
+        cur = map_with(cur, pname, d)
+      },
+      .PUsing(uname, ureq, uat) => {
+        walk_req(b, ureq)
+        let d = DefInfo(uname, .DKParam, uat, detail)
+        add_def(b, d)
+        add_scope_binding(b, ScopeBinding(uname, .SKVariable, detail, scope, uat.start))
+        cur = map_with(cur, uname, d)
+      }
+    }
+    i = i + 1
+  }
+  match fn_d.fn_sig.sig_ret { .Some(t) => walk_typ(b, t), .None => unit }
+  cur = add_where_items(b, scope, cur, fn_d.fn_sig.sig_where)
+  walk_effect_spans(b, fn_d.fn_sig.sig_effect_spans)
+  walk_expr(b, cur, top_env, self_owner, fn_d.fn_body)
+}
+
+fn walk_stmts(b: Builder, env: Map[String, DefInfo], top_env: Map[String, DefInfo],
+              self_owner: Option[(String, DefInfo)], block_span: diag.Span, stmts: List[ast.Stmt]) -> List[DocSymbol] / Mut {
+  let mut cur = env
+  let mut i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .SLocalFn(lfn) => {
+        let detail = fmt.fmt_fn_sig(lfn.fn_sig)
+        let d = DefInfo(lfn.fn_sig.sig_name, .DKLocalFn, lfn.fn_sig.sig_name_at, detail)
+        add_def(b, d)
+        add_scope_binding(b, ScopeBinding(lfn.fn_sig.sig_name, .SKFunction, detail, block_span, block_span.start))
+        cur = map_with(cur, lfn.fn_sig.sig_name, d)
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  let out = MutList[DocSymbol].new()
+  i = 0
+  while i < stmts.len {
+    match stmts[i] {
+      .SLet(l_mut, l_pat, l_typ, l_init, _) => {
+        match l_typ { .Some(t) => walk_typ(b, t), .None => unit }
+        walk_expr(b, cur, top_env, self_owner, l_init).for_each(s => out.push(s))
+        cur = walk_pattern(b, cur, block_span, l_mut, l_typ, l_pat)
+      },
+      .SLocalFn(lfn) => {
+        let detail = fmt.fmt_fn_sig(lfn.fn_sig)
+        let nested = walk_fn_body(b, cur, top_env, self_owner, lfn)
+        out.push(DocSymbol(lfn.fn_sig.sig_name, detail, .SKFunction, extend_span(lfn.fn_at, nested), lfn.fn_sig.sig_name_at, nested))
+      },
+      .SImport(_) => unit,
+      .SDefer(e, _) => walk_expr(b, cur, top_env, self_owner, e).for_each(s => out.push(s)),
+      .SExpr(e) => walk_expr(b, cur, top_env, self_owner, e).for_each(s => out.push(s)),
+      .SUse(use_name, use_rhs, use_at) => {
+        walk_expr(b, cur, top_env, self_owner, use_rhs).for_each(s => out.push(s))
+        let detail = "use ${use_name}"
+        let d = DefInfo(use_name, .DKLocal, use_at, detail)
+        add_def(b, d)
+        add_scope_binding(b, ScopeBinding(use_name, .SKVariable, detail, block_span, use_at.start))
+        cur = map_with(cur, use_name, d)
+      }
+    }
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn walk_expr(b: Builder, env: Map[String, DefInfo], top_env: Map[String, DefInfo],
+             self_owner: Option[(String, DefInfo)], e: ast.Expr) -> List[DocSymbol] / Mut {
+  let empty: List[DocSymbol] = []
+  match e.node {
+    .ELit(_) => empty,
+    .EContinue => empty,
+    .EVar(name) => {
+      match env.get(name) { .Some(target) => add_ref(b, e.at, target), .None => unit }
+      empty
+    },
+    .ETuple(xs) => {
+      let out = MutList[DocSymbol].new()
+      xs.for_each(x => walk_expr(b, env, top_env, self_owner, x).for_each(s => out.push(s)))
+      out.snapshot()
+    },
+    .ETemplate(xs) => {
+      let out = MutList[DocSymbol].new()
+      xs.for_each(x => walk_expr(b, env, top_env, self_owner, x).for_each(s => out.push(s)))
+      out.snapshot()
+    },
+    .EList(xs) => {
+      let out = MutList[DocSymbol].new()
+      xs.for_each(x => walk_expr(b, env, top_env, self_owner, x).for_each(s => out.push(s)))
+      out.snapshot()
+    },
+    .EShow(x) => walk_expr(b, env, top_env, self_owner, x),
+    .ETupleProj(x, _) => walk_expr(b, env, top_env, self_owner, x),
+    .EUnary(_, x) => walk_expr(b, env, top_env, self_owner, x),
+    .EAwait(x) => walk_expr(b, env, top_env, self_owner, x),
+    .ETry(x) => walk_expr(b, env, top_env, self_owner, x),
+    .EUnsafe(x) => walk_expr(b, env, top_env, self_owner, x),
+    .ERecover(x) => walk_expr(b, env, top_env, self_owner, x),
+    .ELoop(x) => walk_expr(b, env, top_env, self_owner, x),
+    .EBinary(_, x, y) => concat_syms(walk_expr(b, env, top_env, self_owner, x), walk_expr(b, env, top_env, self_owner, y)),
+    .EAssign(x, y) => concat_syms(walk_expr(b, env, top_env, self_owner, x), walk_expr(b, env, top_env, self_owner, y)),
+    .EIndex(x, y) => {
+      let trefs = MutList[RefEntry].new()
+      collect_bracket_expr(b, trefs, y)
+      if is_valid_span(y.at) { b.bracket_type_refs.push((y.at, trefs.snapshot())) }
+      concat_syms(walk_expr(b, env, top_env, self_owner, x), walk_expr(b, env, top_env, self_owner, y))
+    },
+    .EVariant(prefix, tag, args_opt) => {
+      let owner_hint: Option[String] = if prefix.len == 1 { .Some(prefix[0]) } else { .None }
+      let head_len = (if prefix.len == 0 { 1 } else { prefix.join(".").byte_len() + 1 }) + tag.byte_len()
+      let tag_span = match args_opt {
+        .None => e.at,
+        .Some(_) => e.at.copy(stop = min_int(e.at.stop, e.at.start + head_len))
+      }
+      add_member_ref(b, tag_span, diag.no_span(), tag, owner_hint)
+      match args_opt {
+        .None => empty,
+        .Some(xs) => {
+          let out = MutList[DocSymbol].new()
+          xs.for_each(x => walk_expr(b, env, top_env, self_owner, x).for_each(s => out.push(s)))
+          out.snapshot()
+        }
+      }
+    },
+    .EField(recv, fld) => {
+      let syms = walk_expr(b, env, top_env, self_owner, recv)
+      let owner_hint: Option[String] = match recv.node {
+        .EVar("self") => match self_owner { .Some((n, _)) => .Some(n), .None => .None },
+        .EVar(name) => match (env.get(name), top_env.get(name)) {
+          (.Some(d), .Some(td)) if d.def_span == td.def_span => match td.def_kind {
+            .DKEnum => .Some(name), .DKRecord => .Some(name), .DKClass => .Some(name),
+            .DKInterface => .Some(name), .DKWitness => .Some(name), .DKExtension => .Some(name),
+            _ => .None
+          },
+          _ => .None
+        },
+        _ => .None
+      }
+      let member_span = e.at.copy(start = min_int(e.at.stop, recv.at.stop))
+      add_member_ref(b, member_span, recv.at, fld, owner_hint)
+      syms
+    },
+    .ECopy(base, upds) => {
+      let out = MutList[DocSymbol].new()
+      walk_expr(b, env, top_env, self_owner, base).for_each(s => out.push(s))
+      let mut i = 0
+      while i < upds.len {
+        let (fname, fexpr, fspan) = upds[i]
+        let owner_hint: Option[String] = match base.node {
+          .EVar("self") => match self_owner { .Some((n, _)) => .Some(n), .None => .None },
+          _ => .None
+        }
+        let field_span = fspan.copy(stop = min_int(fspan.stop, fspan.start + fname.byte_len()))
+        add_member_ref(b, field_span, base.at, fname, owner_hint)
+        walk_expr(b, env, top_env, self_owner, fexpr).for_each(s => out.push(s))
+        i = i + 1
+      }
+      out.snapshot()
+    },
+    .ECall(callee, targs, args) => {
+      let out = MutList[DocSymbol].new()
+      walk_expr(b, env, top_env, self_owner, callee).for_each(s => out.push(s))
+      targs.for_each(t => walk_typ(b, t))
+      let mut i = 0
+      while i < args.len {
+        match args[i] {
+          .ArgExpr(ae) => walk_expr(b, env, top_env, self_owner, ae).for_each(s => out.push(s)),
+          .ArgUsing(uname, utargs, uat) => {
+            match env.get(uname) { .Some(target) => add_ref(b, uat, target), .None => unit }
+            utargs.for_each(t => walk_typ(b, t))
+          }
+        }
+        i = i + 1
+      }
+      out.snapshot()
+    },
+    .ETrailing(tr_target, tr_params, tr_body) => {
+      let s0 = walk_expr(b, env, top_env, self_owner, tr_target)
+      let mut cur = env
+      let mut i = 0
+      while i < tr_params.len {
+        let (pname, pat) = tr_params[i]
+        let detail = "param ${pname}"
+        let d = DefInfo(pname, .DKParam, pat, detail)
+        add_def(b, d)
+        add_scope_binding(b, ScopeBinding(pname, .SKVariable, detail, e.at, pat.start))
+        cur = map_with(cur, pname, d)
+        i = i + 1
+      }
+      concat_syms(s0, walk_stmts(b, cur, top_env, self_owner, e.at, tr_body))
+    },
+    .ELambda(lam_params, lam_body) => {
+      let mut cur = env
+      let mut i = 0
+      while i < lam_params.len {
+        let (pname, pat) = lam_params[i]
+        let detail = "param ${pname}"
+        let d = DefInfo(pname, .DKParam, pat, detail)
+        add_def(b, d)
+        add_scope_binding(b, ScopeBinding(pname, .SKVariable, detail, e.at, pat.start))
+        cur = map_with(cur, pname, d)
+        i = i + 1
+      }
+      walk_expr(b, cur, top_env, self_owner, lam_body)
+    },
+    .EBlock(stmts) => walk_stmts(b, env, top_env, self_owner, e.at, stmts),
+    .EIf(cond, thn, els) => {
+      let out = MutList[DocSymbol].new()
+      walk_expr(b, env, top_env, self_owner, cond).for_each(s => out.push(s))
+      walk_expr(b, env, top_env, self_owner, thn).for_each(s => out.push(s))
+      match els { .Some(x) => walk_expr(b, env, top_env, self_owner, x).for_each(s => out.push(s)), .None => unit }
+      out.snapshot()
+    },
+    .EWhile(cond, body) => concat_syms(walk_expr(b, env, top_env, self_owner, cond), walk_expr(b, env, top_env, self_owner, body)),
+    .EBreak(opt) => match opt { .Some(x) => walk_expr(b, env, top_env, self_owner, x), .None => empty },
+    .EReturn(opt) => match opt { .Some(x) => walk_expr(b, env, top_env, self_owner, x), .None => empty },
+    .EMatch(scrut, arms) => {
+      let out = MutList[DocSymbol].new()
+      walk_expr(b, env, top_env, self_owner, scrut).for_each(s => out.push(s))
+      let mut i = 0
+      while i < arms.len {
+        let arm = arms[i]
+        let arm_env = walk_pattern(b, env, arm.arm_at, false, .None, arm.arm_pat)
+        match arm.arm_guard { .Some(g) => walk_expr(b, arm_env, top_env, self_owner, g).for_each(s => out.push(s)), .None => unit }
+        walk_expr(b, arm_env, top_env, self_owner, arm.arm_body).for_each(s => out.push(s))
+        i = i + 1
+      }
+      out.snapshot()
+    }
+  }
+}
+
+fn top_def_of_decl(d: ast.Decl) -> DefInfo / {} = match d {
+  .DFn(f) => DefInfo(f.fn_sig.sig_name, .DKFn, f.fn_sig.sig_name_at, fmt.fmt_fn_sig(f.fn_sig)),
+  .DConst(vis, name, name_at, typ, _, _) => {
+    let ts = match typ { .Some(t) => ": ${fmt.fmt_typ(t)}", .None => "" }
+    DefInfo(name, .DKConst, name_at, "${fmt.fmt_vis(vis)}const ${name}${ts}")
+  },
+  .DRecord(vis, is_opaque, name, name_at, tps, fields, _, _, _) => {
+    let detail = if is_opaque {
+      "${fmt.fmt_vis(vis)}opaque record ${name}${fmt.fmt_tparams(tps)}"
+    } else {
+      "${fmt.fmt_vis(vis)}record ${name}${fmt.fmt_tparams(tps)}(${fields.map(fmt.fmt_field).join(", ")})"
+    }
+    DefInfo(name, .DKRecord, name_at, detail)
+  },
+  .DClass(vis, is_opaque, name, name_at, tps, fields, _, _, _) => {
+    let detail = if is_opaque {
+      "${fmt.fmt_vis(vis)}opaque class ${name}${fmt.fmt_tparams(tps)}"
+    } else {
+      "${fmt.fmt_vis(vis)}class ${name}${fmt.fmt_tparams(tps)}(${fields.map(fmt.fmt_field).join(", ")})"
+    }
+    DefInfo(name, .DKClass, name_at, detail)
+  },
+  .DEnum(vis, is_opaque, name, name_at, tps, _, _, _, _) => {
+    let op = if is_opaque { "opaque " } else { "" }
+    DefInfo(name, .DKEnum, name_at, "${fmt.fmt_vis(vis)}${op}enum ${name}${fmt.fmt_tparams(tps)}")
+  },
+  .DInterface(vis, name, name_at, tps, _, _) =>
+    DefInfo(name, .DKInterface, name_at, "${fmt.fmt_vis(vis)}interface ${name}${fmt.fmt_tparams(tps)}"),
+  .DWitness(vis, name, name_at, tps, iface, target, _, _, _) =>
+    DefInfo(name, .DKWitness, name_at, "${fmt.fmt_vis(vis)}witness ${name}${fmt.fmt_tparams(tps)}: ${fmt.fmt_iface_ref(iface)} for ${fmt.fmt_typ(target)}"),
+  .DExtension(vis, name, name_at, tps, target, _, _) =>
+    DefInfo(name, .DKExtension, name_at, "${fmt.fmt_vis(vis)}extension ${name}${fmt.fmt_tparams(tps)} for ${fmt.fmt_typ(target)}"),
+  .DConstraint(vis, name, name_at, param, _, reqs, _) =>
+    DefInfo(name, .DKConstraint, name_at, "${fmt.fmt_vis(vis)}constraint ${name}[${param}] = ${reqs.map(fmt.fmt_req).join(" + ")}")
+}
+
+fn index_fields(b: Builder, owner: String, fields: List[ast.FieldDecl]) -> List[DocSymbol] / Mut {
+  let empty: List[DocSymbol] = []
+  let out = MutList[DocSymbol].new()
+  let mut i = 0
+  while i < fields.len {
+    let fd = fields[i]
+    walk_typ(b, fd.f_typ)
+    let detail = fmt.fmt_field(fd)
+    let d = DefInfo(fd.f_name, .DKField(owner), fd.f_at, detail)
+    add_def(b, d)
+    add_member(b, owner, d)
+    out.push(DocSymbol(fd.f_name, fmt.fmt_typ(fd.f_typ), .SKField, fd.f_at, fd.f_at, empty))
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+fn index_methods(b: Builder, env: Map[String, DefInfo], top_env: Map[String, DefInfo],
+                 owners: List[String], self_owner: Option[(String, DefInfo)], methods: List[ast.FnDecl]) -> List[DocSymbol] / Mut {
+  let primary_owner = if owners.len > 0 { owners[0] } else { "" }
+  let out = MutList[DocSymbol].new()
+  let mut i = 0
+  while i < methods.len {
+    let m = methods[i]
+    let detail = fmt.fmt_fn_sig(m.fn_sig)
+    let d = DefInfo(m.fn_sig.sig_name, .DKMethod(primary_owner), m.fn_sig.sig_name_at, detail)
+    add_def(b, d)
+    owners.for_each(o => add_member(b, o, d))
+    let nested = walk_fn_body(b, env, top_env, self_owner, m)
+    out.push(DocSymbol(m.fn_sig.sig_name, detail, .SKMethod, extend_span(m.fn_at, nested), m.fn_sig.sig_name_at, nested))
+    i = i + 1
+  }
+  out.snapshot()
+}
+
+pub fn build(file: ast.File) -> Index / Mut {
+  let b = Builder(
+    empty_map(), empty_map(), empty_map(),
+    MutList[DefInfo].new(), MutList[RefEntry].new(),
+    MutList[(diag.Span, List[RefEntry])].new(),
+    MutList[(diag.Span, Option[DefInfo])].new(),
+    MutList[(List[String], String, diag.Span)].new(),
+    MutList[MemberRef].new(), MutList[(String, DefInfo)].new(),
+    MutList[ScopeBinding].new()
+  )
+  let top_defs = file.f_decls.map(top_def_of_decl)
+  top_defs.for_each(d => add_def(b, d))
+  let top_env = Map[String, DefInfo].build { out =>
+    top_defs.for_each(d => ignore(out.insert(d.def_name, d)))
+  }
+  b.top_env = top_env
+  let empty_syms: List[DocSymbol] = []
+  let doc_symbols = MutList[DocSymbol].new()
+  let mut i = 0
+  while i < file.f_decls.len {
+    let decl = file.f_decls[i]
+    let top_def = top_defs[i]
+    let sym = match decl {
+      .DFn(f) => {
+        let nested = walk_fn_body(b, top_env, top_env, .None, f)
+        DocSymbol(f.fn_sig.sig_name, top_def.def_detail, .SKFunction, extend_span(f.fn_at, nested), f.fn_sig.sig_name_at, nested)
+      },
+      .DConst(_, name, name_at, typ, init, c_at) => {
+        match typ { .Some(t) => walk_typ(b, t), .None => unit }
+        let nested = walk_expr(b, top_env, top_env, .None, init)
+        let det = match typ { .Some(t) => fmt.fmt_typ(t), .None => "const" }
+        DocSymbol(name, det, .SKConstant, extend_span(c_at, nested), name_at, nested)
+      },
+      .DRecord(_, _, name, _, tps, fields, conforms, methods, r_at) => {
+        let mut full_scope = r_at
+        fields.for_each(f => { full_scope = span_union(full_scope, f.f_at) })
+        conforms.for_each(ir => { full_scope = span_union(full_scope, ir.ir_at) })
+        methods.for_each(m => { full_scope = span_union(full_scope, m.fn_at) })
+        let (pt, pe) = push_tparams(b, full_scope, tps)
+        defer { b.type_env = pt; b.eff_env = pe }
+        conforms.for_each(ir => walk_iface_ref(b, ir))
+        let f_syms = index_fields(b, name, fields)
+        let m_syms = index_methods(b, top_env, top_env, [name], .Some((name, top_def)), methods)
+        let children = concat_syms(f_syms, m_syms)
+        DocSymbol(name, top_def.def_detail, .SKStruct, extend_span(r_at, children), top_def.def_span, children)
+      },
+      .DClass(_, _, name, _, tps, fields, conforms, methods, cl_at) => {
+        let mut full_scope = cl_at
+        fields.for_each(f => { full_scope = span_union(full_scope, f.f_at) })
+        conforms.for_each(ir => { full_scope = span_union(full_scope, ir.ir_at) })
+        methods.for_each(m => { full_scope = span_union(full_scope, m.fn_at) })
+        let (pt, pe) = push_tparams(b, full_scope, tps)
+        defer { b.type_env = pt; b.eff_env = pe }
+        conforms.for_each(ir => walk_iface_ref(b, ir))
+        let f_syms = index_fields(b, name, fields)
+        let m_syms = index_methods(b, top_env, top_env, [name], .Some((name, top_def)), methods)
+        let children = concat_syms(f_syms, m_syms)
+        DocSymbol(name, top_def.def_detail, .SKClass, extend_span(cl_at, children), top_def.def_span, children)
+      },
+      .DEnum(_, _, name, _, tps, conforms, cases, methods, en_at) => {
+        let mut full_scope = en_at
+        cases.for_each(ec => { full_scope = span_union(full_scope, ec.ec_at) })
+        conforms.for_each(ir => { full_scope = span_union(full_scope, ir.ir_at) })
+        methods.for_each(m => { full_scope = span_union(full_scope, m.fn_at) })
+        let (pt, pe) = push_tparams(b, full_scope, tps)
+        defer { b.type_env = pt; b.eff_env = pe }
+        conforms.for_each(ir => walk_iface_ref(b, ir))
+        let c_syms = MutList[DocSymbol].new()
+        let mut ci = 0
+        while ci < cases.len {
+          let ec = cases[ci]
+          let detail = "${name}.${fmt.fmt_enum_case(ec)}"
+          let d = DefInfo(ec.ec_name, .DKEnumCase(name), ec.ec_at, detail)
+          add_def(b, d)
+          add_member(b, name, d)
+          let cf_syms = index_fields(b, "${name}.${ec.ec_name}", ec.ec_fields)
+          c_syms.push(DocSymbol(ec.ec_name, fmt.fmt_enum_case(ec), .SKEnumMember, extend_span(ec.ec_at, cf_syms), ec.ec_at, cf_syms))
+          ci = ci + 1
+        }
+        let m_syms = index_methods(b, top_env, top_env, [name], .Some((name, top_def)), methods)
+        let children = concat_syms(c_syms.snapshot(), m_syms)
+        DocSymbol(name, top_def.def_detail, .SKEnum, extend_span(en_at, children), top_def.def_span, children)
+      },
+      .DInterface(_, name, _, tps, methods, if_at) => {
+        let mut full_scope = if_at
+        methods.for_each(ms => { full_scope = span_union(full_scope, ms.sig_at) })
+        let (pt, pe) = push_tparams(b, full_scope, tps)
+        defer { b.type_env = pt; b.eff_env = pe }
+        let m_syms = MutList[DocSymbol].new()
+        let mut mi = 0
+        while mi < methods.len {
+          let ms = methods[mi]
+          let (mpt, mpe) = push_tparams(b, ms.sig_at, ms.sig_tparams)
+          ms.sig_params.for_each(p => match p {
+            .PVal(_, ptyp, _) => walk_param_typ(b, ptyp),
+            .PUsing(_, ureq, _) => walk_req(b, ureq)
+          })
+          match ms.sig_ret { .Some(t) => walk_typ(b, t), .None => unit }
+          ms.sig_where.for_each(w => walk_req(b, w.w_req))
+          walk_effect_spans(b, ms.sig_effect_spans)
+          b.type_env = mpt
+          b.eff_env = mpe
+          let detail = fmt.fmt_fn_sig(ms)
+          let d = DefInfo(ms.sig_name, .DKMethod(name), ms.sig_name_at, detail)
+          add_def(b, d)
+          add_member(b, name, d)
+          m_syms.push(DocSymbol(ms.sig_name, detail, .SKMethod, ms.sig_at, ms.sig_name_at, empty_syms))
+          mi = mi + 1
+        }
+        let ms_list = m_syms.snapshot()
+        DocSymbol(name, top_def.def_detail, .SKInterface, extend_span(if_at, ms_list), top_def.def_span, ms_list)
+      },
+      .DWitness(_, name, _, tps, iface, target, where_items, methods, wi_at) => {
+        let mut full_scope = span_union(wi_at, iface.ir_at)
+        where_items.for_each(w => { full_scope = span_union(full_scope, w.w_at) })
+        methods.for_each(m => { full_scope = span_union(full_scope, m.fn_at) })
+        let (pt, pe) = push_tparams(b, full_scope, tps)
+        defer { b.type_env = pt; b.eff_env = pe }
+        walk_iface_ref(b, iface)
+        walk_typ(b, target)
+        let w_env = add_where_items(b, full_scope, top_env, where_items)
+        let target_owner = target_type_name(target)
+        let owners = match target_owner {
+          .Some(t) if t != name => [name, t],
+          _ => [name]
+        }
+        let self_owner: Option[(String, DefInfo)] = match target_owner {
+          .Some(t) => .Some((t, match top_env.get(t) { .Some(d) => d, .None => top_def })),
+          .None => .Some((name, top_def))
+        }
+        let m_syms = index_methods(b, w_env, top_env, owners, self_owner, methods)
+        DocSymbol(name, "${fmt.fmt_iface_ref(iface)} for ${fmt.fmt_typ(target)}", .SKNamespace, extend_span(wi_at, m_syms), top_def.def_span, m_syms)
+      },
+      .DExtension(_, name, _, tps, target, methods, ex_at) => {
+        let mut full_scope = ex_at
+        methods.for_each(m => { full_scope = span_union(full_scope, m.fn_at) })
+        let (pt, pe) = push_tparams(b, full_scope, tps)
+        defer { b.type_env = pt; b.eff_env = pe }
+        walk_typ(b, target)
+        let target_owner = target_type_name(target)
+        let owners = match target_owner {
+          .Some(t) if t != name => [t, name],
+          _ => [name]
+        }
+        let self_owner: Option[(String, DefInfo)] = match target_owner {
+          .Some(t) => .Some((t, match top_env.get(t) { .Some(d) => d, .None => top_def })),
+          .None => .Some((name, top_def))
+        }
+        let m_syms = index_methods(b, top_env, top_env, owners, self_owner, methods)
+        DocSymbol(name, "for ${fmt.fmt_typ(target)}", .SKNamespace, extend_span(ex_at, m_syms), top_def.def_span, m_syms)
+      },
+      .DConstraint(_, name, _, param, param_at, reqs, co_at) => {
+        let d = DefInfo(param, .DKTypeParam, param_at, "type ${param}")
+        add_def(b, d)
+        add_scope_binding(b, ScopeBinding(param, .SKInterface, d.def_detail, co_at, param_at.start))
+        let prev_t = b.type_env
+        b.type_env = map_with(prev_t, param, d)
+        reqs.for_each(r => walk_req(b, r))
+        b.type_env = prev_t
+        DocSymbol(name, top_def.def_detail, .SKInterface, co_at, top_def.def_span, empty_syms)
+      }
+    }
+    doc_symbols.push(sym)
+    i = i + 1
+  }
+  Index(
+    doc_symbols.snapshot(),
+    top_defs,
+    b.all_defs.snapshot(),
+    b.refs.snapshot(),
+    b.bracket_type_refs.snapshot(),
+    b.eff_ref_spans.snapshot(),
+    b.qual_type_refs.snapshot(),
+    b.member_refs.snapshot(),
+    b.members_by_owner.snapshot(),
+    b.scope_bindings.snapshot()
+  )
+}
+
+// ---- Queries over built index ----
+
+fn resolve_member(idx: Index, owner_opt: Option[String], name: String) -> Option[DefInfo] / {} {
+  match owner_opt {
+    .Some(owner) => {
+      let base = fmt.strip_type_args(owner)
+      let mut i = 0
+      while i < idx.members_by_owner.len {
+        let (o, d) = idx.members_by_owner[i]
+        if o == base && d.def_name == name { return .Some(d) }
+        i = i + 1
+      }
+      .None
+    },
+    .None => {
+      let mut i = 0
+      while i < idx.members_by_owner.len {
+        let (_, d) = idx.members_by_owner[i]
+        if d.def_name == name { return .Some(d) }
+        i = i + 1
+      }
+      .None
+    }
+  }
+}
+
+fn best_matching[T](items: List[T], pred: scoped fn(diag.Span) -> Bool / {}, span_of: scoped fn(T) -> diag.Span / {}) -> Option[T] / {} {
+  let mut best: Option[T] = .None
+  let mut best_len = 0
+  let mut i = 0
+  while i < items.len {
+    let item = items[i]
+    let sp = span_of(item)
+    if pred(sp) {
+      let l = span_len(sp)
+      match best {
+        .None => { best = .Some(item); best_len = l },
+        .Some(_) if l <= best_len => { best = .Some(item); best_len = l },
+        _ => unit
+      }
+    }
+    i = i + 1
+  }
+  best
+}
+
+pub fn lookup_qual_type_at(idx: Index, off: Int) -> Option[(List[String], String, diag.Span)] / {} {
+  match best_matching[(List[String], String, diag.Span)](idx.qual_type_refs, sp => span_contains_half_open(sp, off), x => x.2) {
+    .Some(hit) => .Some(hit),
+    .None => best_matching[(List[String], String, diag.Span)](idx.qual_type_refs, sp => span_contains_closed(sp, off), x => x.2)
+  }
+}
+
+fn find_symbol_with(
+  idx: Index,
+  is_type_arg: scoped fn(diag.Span) -> Bool / {},
+  recv_type_at: scoped fn(diag.Span) -> Option[String] / {},
+  pred: scoped fn(diag.Span) -> Bool / {}
+) -> Option[(diag.Span, DefInfo, Bool)] / {} {
+  let type_arg_cands = List[RefEntry].build { out =>
+    idx.bracket_type_refs.for_each(pair => {
+      if pred(pair.0) && is_type_arg(pair.0) { pair.1.for_each(r => out.push(r)) }
+    })
+  }
+  let mut in_type_arg = false
+  let mut bi = 0
+  while bi < idx.bracket_type_refs.len {
+    if pred(idx.bracket_type_refs[bi].0) && is_type_arg(idx.bracket_type_refs[bi].0) { in_type_arg = true; break }
+    bi = bi + 1
+  }
+  if in_type_arg {
+    return match best_matching[RefEntry](type_arg_cands, pred, r => r.ref_span) {
+      .Some(r) => .Some((r.ref_span, r.ref_target, false)),
+      .None => .None
+    }
+  }
+  match best_matching[(diag.Span, Option[DefInfo])](idx.eff_ref_spans, pred, p => p.0) {
+    .Some((sp, target)) => return match target { .Some(d) => .Some((sp, d, false)), .None => .None },
+    .None => unit
+  }
+  let best_ref = best_matching[RefEntry](idx.refs, pred, r => r.ref_span)
+  let best_mref = best_matching[MemberRef](idx.member_refs, pred, m => m.mref_span)
+  let resolved_mref: Option[(diag.Span, DefInfo, Bool)] = match best_mref {
+    .None => .None,
+    .Some(m) => {
+      let owner_opt: Option[String] = match m.mref_owner_hint {
+        .Some(h) => .Some(h),
+        .None => if is_valid_span(m.mref_recv_span) { recv_type_at(m.mref_recv_span) } else { .None }
+      }
+      let uf = match owner_opt { .None => true, .Some(_) => false }
+      match resolve_member(idx, owner_opt, m.mref_name) {
+        .Some(d) => .Some((m.mref_span, d, uf)),
+        .None => .None
+      }
+    }
+  }
+  match (best_ref, resolved_mref) {
+    (.Some(r), .Some((msp, md, uf))) =>
+      if span_len(msp) < span_len(r.ref_span) { .Some((msp, md, uf)) } else { .Some((r.ref_span, r.ref_target, false)) },
+    (.Some(r), .None) => .Some((r.ref_span, r.ref_target, false)),
+    (.None, .Some(hit)) => .Some(hit),
+    (.None, .None) => match best_matching[DefInfo](idx.all_defs, pred, d => d.def_span) {
+      .Some(d) => .Some((d.def_span, d, false)),
+      .None => .None
+    }
+  }
+}
+
+pub fn lookup_symbol_at_detailed(
+  idx: Index,
+  is_type_arg: scoped fn(diag.Span) -> Bool / {},
+  recv_type_at: scoped fn(diag.Span) -> Option[String] / {},
+  off: Int
+) -> Option[(diag.Span, DefInfo, Bool)] / {} =
+  match find_symbol_with(idx, is_type_arg, recv_type_at, sp => span_contains_half_open(sp, off)) {
+    .Some(hit) => .Some(hit),
+    .None => find_symbol_with(idx, is_type_arg, recv_type_at, sp => span_contains_closed(sp, off))
+  }
+
+pub fn kind_of_def(k: DefKind) -> fmt.CompletionKind / {} = match k {
+  .DKFn => .CKFunction, .DKLocalFn => .CKFunction, .DKMethod(_) => .CKMethod,
+  .DKConst => .CKConstant, .DKRecord => .CKStruct, .DKClass => .CKClass,
+  .DKEnum => .CKEnum, .DKEnumCase(_) => .CKEnumMember, .DKField(_) => .CKField,
+  .DKInterface => .CKInterface, .DKConstraint => .CKInterface, .DKTypeParam => .CKInterface,
+  .DKWitness => .CKModule, .DKExtension => .CKModule, .DKParam => .CKVariable, .DKLocal => .CKVariable
+}
+
+pub fn members_for_owner(idx: Index, owner: String) -> List[fmt.CompletionItem] / Mut {
+  let base = fmt.owner_lookup_name(owner)
+  let out = MutList[fmt.CompletionItem].new()
+  let mut i = 0
+  while i < idx.members_by_owner.len {
+    let (o, d) = idx.members_by_owner[i]
+    if o == base { out.push(fmt.CompletionItem(d.def_name, kind_of_def(d.def_kind), d.def_detail)) }
+    i = i + 1
+  }
+  fmt.builtin_members_for_owner(owner).for_each(it => out.push(it))
+  fmt.dedup_completions(out.snapshot())
+}
+
+fn extract_colon_type(detail: String) -> Option[String] / {} {
+  let b = detail.bytes()
+  let mut i = 0
+  while i + 1 < b.len {
+    if b[i] == 58 && b[i + 1] == 32 {
+      let raw = fmt.trim_ascii(fmt.sub_from(detail, i + 2))
+      if raw == "" { return .None }
+      let rb = raw.bytes()
+      let mut j = 0
+      while j + 5 <= rb.len {
+        if rb[j..<j + 5] == b" for " {
+          let pfx = match rb[0..<j].to_string() { .Ok(v) => v, .Err(_) => raw }
+          return .Some(fmt.trim_ascii(pfx))
+        }
+        j = j + 1
+      }
+      return .Some(raw)
+    }
+    i = i + 1
+  }
+  .None
+}
+
+fn owner_from_def(d: DefInfo) -> Option[String] / {} = match d.def_kind {
+  .DKRecord => .Some(d.def_name), .DKClass => .Some(d.def_name), .DKEnum => .Some(d.def_name),
+  .DKInterface => .Some(d.def_name), .DKWitness => .Some(d.def_name), .DKExtension => .Some(d.def_name),
+  .DKParam => extract_colon_type(d.def_detail),
+  .DKConst => extract_colon_type(d.def_detail),
+  .DKLocal => extract_colon_type(d.def_detail),
+  .DKField(_) => extract_colon_type(d.def_detail),
+  _ => .None
+}
+
+pub fn receiver_type_hint(idx: Index, recv_off: Int, recv_name: Option[String]) -> Option[String] / {} {
+  match lookup_symbol_at_detailed(idx, _ => false, _ => .None, recv_off) {
+    .Some((_, d, _)) => match owner_from_def(d) { .Some(h) => return .Some(h), .None => unit },
+    .None => unit
+  }
+  let name = match recv_name { .Some(n) => n, .None => return .None }
+  let mut i = idx.scope_bindings.len
+  while i > 0 {
+    i = i - 1
+    let sb = idx.scope_bindings[i]
+    if sb.sb_name == name && span_contains_closed(sb.sb_scope, recv_off) && sb.sb_decl_start <= recv_off {
+      match extract_colon_type(sb.sb_detail) { .Some(h) => return .Some(h), .None => unit }
+    }
+  }
+  i = idx.scope_bindings.len
+  while i > 0 {
+    i = i - 1
+    let sb = idx.scope_bindings[i]
+    if sb.sb_name == name {
+      match extract_colon_type(sb.sb_detail) { .Some(h) => return .Some(h), .None => unit }
+    }
+  }
+  i = 0
+  while i < idx.top_defs.len {
+    if idx.top_defs[i].def_name == name {
+      match owner_from_def(idx.top_defs[i]) { .Some(h) => return .Some(h), .None => unit }
+    }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn completions_at(idx: Index, member_owner: Option[String], off: Int) -> List[fmt.CompletionItem] / Mut {
+  match member_owner {
+    .Some(owner) => {
+      let ms = members_for_owner(idx, owner)
+      if ms.len > 0 { return ms }
+      let all = idx.members_by_owner.map(p => fmt.CompletionItem(p.1.def_name, kind_of_def(p.1.def_kind), p.1.def_detail))
+      return fmt.dedup_completions(all)
+    },
+    .None => unit
+  }
+  let out = MutList[fmt.CompletionItem].new()
+  let mut i = idx.scope_bindings.len
+  while i > 0 {
+    i = i - 1
+    let sb = idx.scope_bindings[i]
+    if span_contains_closed(sb.sb_scope, off) && sb.sb_decl_start <= off {
+      out.push(fmt.CompletionItem(sb.sb_name, fmt.completion_kind_of_symbol(sb.sb_kind), sb.sb_detail))
+    }
+  }
+  idx.top_defs.for_each(d => out.push(fmt.CompletionItem(d.def_name, kind_of_def(d.def_kind), d.def_detail)))
+  fmt.prelude_items().for_each(it => out.push(it))
+  fmt.keyword_items().for_each(it => out.push(it))
+  fmt.dedup_completions(out.snapshot())
+}
+
+pub fn fallback_completions() -> List[fmt.CompletionItem] / Mut {
+  let out = MutList[fmt.CompletionItem].new()
+  fmt.prelude_items().for_each(it => out.push(it))
+  fmt.keyword_items().for_each(it => out.push(it))
+  fmt.dedup_completions(out.snapshot())
+}
+
+pub fn find_top_def(idx: Index, name: String) -> Option[DefInfo] / {} {
+  let mut i = 0
+  while i < idx.top_defs.len {
+    if idx.top_defs[i].def_name == name { return .Some(idx.top_defs[i]) }
+    i = i + 1
+  }
+  .None
+}
+
+fn is_opaque_owner(idx: Index, owner: String) -> Bool / {} = match find_top_def(idx, owner) {
+  .Some(d) =>
+    fmt.starts_with(d.def_detail, "opaque ") ||
+    fmt.starts_with(d.def_detail, "pub opaque ") ||
+    fmt.starts_with(d.def_detail, "internal opaque "),
+  .None => false
+}
+
+pub fn find_member_def(idx: Index, owner: String, member: String) -> Option[DefInfo] / {} {
+  let hide_repr = is_opaque_owner(idx, owner)
+  let mut i = 0
+  while i < idx.members_by_owner.len {
+    let (o, d) = idx.members_by_owner[i]
+    if o == owner && d.def_name == member {
+      if hide_repr {
+        match d.def_kind {
+          .DKField(_) => unit,
+          .DKEnumCase(_) => unit,
+          _ => return .Some(d)
+        }
+      } else {
+        return .Some(d)
+      }
+    }
+    i = i + 1
+  }
+  .None
+}
+
+pub fn export_completions(submodules: List[(String, String)], include_internal: Bool, idx: Index) -> List[fmt.CompletionItem] / Mut {
+  let out = MutList[fmt.CompletionItem].new()
+  idx.top_defs.for_each(d => {
+    if include_internal || fmt.starts_with(d.def_detail, "pub ") {
+      out.push(fmt.CompletionItem(d.def_name, kind_of_def(d.def_kind), d.def_detail))
+    }
+  })
+  submodules.for_each(p => out.push(fmt.CompletionItem(p.0, .CKModule, "module ${p.1}")))
+  fmt.dedup_completions(out.snapshot())
+}
