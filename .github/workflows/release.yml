@@ -73,6 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           keel --version
+          keel fetch
           keel test --locked
           keel build --release --locked -o "target/release/${{ matrix.exe }}"
           "./target/release/${{ matrix.exe }}" --version
