@@ -17,7 +17,7 @@ import module lsp_index as idx
 import module lsp_index_fmt as fmt
 import module lsp_json as j
 import module lsp_pos as pos
-import module lsp_sigs as sigs
+import package keel_compiler module check.sig_sites as sigs
 
 pub enum LifecycleState {
   Uninitialized,

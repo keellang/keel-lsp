@@ -16,13 +16,13 @@ import package keel_compiler module check.annotations as ann
 import package keel_compiler module check.checker
 import package keel_compiler module check.module_env
 import package keel_compiler module check.sig_fingerprint as fp
+import package keel_compiler module check.sig_sites as sigs
 import package keel_compiler module check.sig_types as st
 import package keel_compiler module check.test_check
 import package keel_compiler module check.types as ty
 import module lsp_db_fs as fs
 import module lsp_index as idx
 import module lsp_index_fmt as fmt
-import module lsp_sigs as sigs
 
 pub record HoverInfo(hover_markdown: String, hover_span: diag.Span)
 pub record DefinitionInfo(def_uri: String, def_span: diag.Span)

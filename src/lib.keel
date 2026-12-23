@@ -8,4 +8,3 @@ pub import module lsp_index_fmt
 pub import module lsp_json
 pub import module lsp_pos
 pub import module lsp_server
-pub import module lsp_sigs
