@@ -1,15 +1,28 @@
 name: CI
-on:
-  push:
-  pull_request:
+on: [push, pull_request]
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Keel
-        run: curl -fsSL https://raw.githubusercontent.com/keellang/keel/main/install.sh | sh
+      - name: Install toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang python3 curl ca-certificates
+      - name: Install Keel v1.2.0
+        run: |
+          set -euo pipefail
+          base="https://github.com/keellang/keel/releases/download/v1.2.0"
+          arc="keel-1.2.0-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "$base/$arc" -o "/tmp/$arc"
+          curl -fsSL "$base/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
+          (cd /tmp && grep " $arc\$" SHA256SUMS.txt | sha256sum -c -)
+          tar -xzf "/tmp/$arc" -C /opt
+          echo "/opt/keel-1.2.0-x86_64-unknown-linux-gnu/bin" >> "$GITHUB_PATH"
       - name: Test Keel package
-        run: keel test
+        run: keel test --locked
+      - name: Build
+        run: keel build --release --locked -o target/release/keel-lsp
       - name: Test LSP protocol
-        run: python3 scripts/test_lsp.py --lsp target/release/keel_lsp
+        run: python3 scripts/test_lsp.py --lsp target/release/keel-lsp

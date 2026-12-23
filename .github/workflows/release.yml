@@ -55,14 +55,17 @@ jobs:
         run: |
           set -euo pipefail
           URL="https://github.com/keellang/keel/releases/download/v${KEEL_VERSION}/keel-${KEEL_VERSION}-${TARGET}.${ARCHIVE}"
+          SUMS_URL="https://github.com/keellang/keel/releases/download/v${KEEL_VERSION}/SHA256SUMS.txt"
           mkdir -p "$HOME/.keel-toolchain"
           curl -fsSL "$URL" -o "keel-dist.${ARCHIVE}"
+          curl -fsSL "$SUMS_URL" -o SHA256SUMS.txt
+          grep " keel-${KEEL_VERSION}-${TARGET}.${ARCHIVE}\$" SHA256SUMS.txt | python3 -c 'import hashlib,sys; exp,name=sys.stdin.read().split(); got=hashlib.sha256(open("keel-dist."+sys.argv[1],"rb").read()).hexdigest(); assert got==exp, f"{name}: {got} != {exp}"' "$ARCHIVE"
           if [ "$ARCHIVE" = "zip" ]; then
             python3 -c 'import zipfile, sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "keel-dist.${ARCHIVE}" "$HOME/.keel-toolchain"
           else
             tar -xzf "keel-dist.${ARCHIVE}" -C "$HOME/.keel-toolchain"
           fi
-          rm -f "keel-dist.${ARCHIVE}"
+          rm -f "keel-dist.${ARCHIVE}" SHA256SUMS.txt
           echo "$HOME/.keel-toolchain/keel-${KEEL_VERSION}-${TARGET}/bin" >> "$GITHUB_PATH"
 
       - name: Build and test
@@ -70,8 +73,8 @@ jobs:
         run: |
           set -euo pipefail
           keel --version
-          keel test
-          keel build --release -o "target/release/${{ matrix.exe }}"
+          keel test --locked
+          keel build --release --locked -o "target/release/${{ matrix.exe }}"
           "./target/release/${{ matrix.exe }}" --version
           python3 scripts/test_lsp.py --lsp "target/release/${{ matrix.exe }}"
 
@@ -128,8 +131,8 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist-all/* --clobber
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-all/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" dist-all/* --title "keel-lsp ${TAG}" --generate-notes
+            gh release create "$TAG" dist-all/* --repo "$GITHUB_REPOSITORY" --title "keel-lsp ${TAG}" --generate-notes
           fi

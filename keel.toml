@@ -7,4 +7,4 @@ src_dir = "src"
 
 [dependencies]
 std = { builtin = "std" }
-keel_compiler = { path = "../keel-lang/compiler" }
+keel_compiler = { git = "https://github.com/keellang/keel", tag = "v1.2.0", subdir = "compiler" }

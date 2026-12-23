@@ -2,10 +2,24 @@ import argparse
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
+import urllib.parse
 
-REPO = pathlib.Path(r"D:\projects\keel-lang")
+def _find_keel_root():
+    for cand in (os.environ.get("KEEL_REPO"),):
+        if cand and pathlib.Path(cand).is_dir():
+            return pathlib.Path(cand)
+    keel_bin = shutil.which("keel")
+    if keel_bin:
+        root = pathlib.Path(keel_bin).resolve().parent.parent
+        if (root / "std").is_dir():
+            return root
+    fallback = pathlib.Path(r"D:\projects\keel-lang")
+    return fallback if fallback.is_dir() else None
+
+REPO = _find_keel_root()
 
 def file_uri(path):
     return pathlib.Path(path).resolve().as_uri()
@@ -15,8 +29,11 @@ def toml_escape_path(path):
 
 def make_env(extra=None):
     env = dict(os.environ)
-    env["KEEL_STD_DIR"] = str(REPO / "std")
-    env["KEEL_RUNTIME_DIR"] = str(REPO / "runtime" / "native")
+    if REPO is not None:
+        if "KEEL_STD_DIR" not in env and (REPO / "std").is_dir():
+            env["KEEL_STD_DIR"] = str(REPO / "std")
+        if "KEEL_RUNTIME_DIR" not in env and (REPO / "runtime" / "native").is_dir():
+            env["KEEL_RUNTIME_DIR"] = str(REPO / "runtime" / "native")
     for k in ("KEEL_GC_STRESS", "KEEL_GC_SHADOW_CHECK", "KEEL_RT_JSON", "KEEL_RT_PROFILE"):
         env.pop(k, None)
     if extra: env.update(extra)
@@ -360,7 +377,7 @@ def suite_cli_and_formatting(binary):
             proc.stdin.write(lsp_encode({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"keel","version":1,"text":src}}})); proc.stdin.flush(); lsp_read(proc.stdout)
             proc.stdin.write(lsp_encode({"jsonrpc":"2.0","id":2,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{}}})); proc.stdin.flush(); changed=lsp_read(proc.stdout)
             assert changed["result"][0]["newText"] == "fn main() -> Int = 1" + ("\r\n" if os.name == "nt" else "\n"); checks += 1
-            proc.stdin.write(lsp_encode({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":"fn main() -> Int = 1" + ("\\r\\n" if os.name == "nt" else "\\n")}]}})); proc.stdin.flush(); lsp_read(proc.stdout)
+            proc.stdin.write(lsp_encode({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":"fn main() -> Int = 1" + ("\r\n" if os.name == "nt" else "\n")}]}})); proc.stdin.flush(); lsp_read(proc.stdout)
             proc.stdin.write(lsp_encode({"jsonrpc":"2.0","id":3,"method":"textDocument/formatting","params":{"textDocument":{"uri":uri},"options":{}}})); proc.stdin.flush(); unchanged = lsp_read(proc.stdout)
             while unchanged.get("id") != 3: unchanged = lsp_read(proc.stdout)
             assert unchanged["result"] == []
