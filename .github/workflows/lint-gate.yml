@@ -1,0 +1,13 @@
+name: Lint Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    uses: keellang/.github/.github/workflows/lint-gate.yml@main

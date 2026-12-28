@@ -349,7 +349,7 @@ def suite_lsp_and_gc_soak(keel):
     return checks
 
 def run_process(binary, args, env=None):
-    return subprocess.run([str(binary), *args], env=env or make_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return subprocess.run([str(binary), *args], env=env or make_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", timeout=60)
 
 def suite_cli_and_formatting(binary):
     checks = 0
